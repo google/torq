@@ -25,15 +25,13 @@ import os
 import webbrowser
 from contextlib import redirect_stdout
 from unittest import mock
-from src.open_ui_utils import download_trace_processor, open_trace
+from src.open_ui_utils import TORQ_TEMP_TRACE_PROCESSOR, download_trace_processor, open_trace
 from tests.test_utils import generate_mock_completed_process, run_cli
 
 ANDROID_BUILD_TOP = "/main"
 TEST_FILE = "file.txtpb"
 TEST_FILE_WITH_SHELL_METACHARACTERS = "/tmp/trace;touch injected;.perfetto-trace"
-TORQ_TEMP_DIR = "/tmp/.torq"
 PERFETTO_BINARY = "/trace_processor"
-TORQ_TEMP_TRACE_PROCESSOR = TORQ_TEMP_DIR + PERFETTO_BINARY
 ANDROID_PERFETTO_TOOLS_DIR = "/external/perfetto/tools"
 ANDROID_TRACE_PROCESSOR = ANDROID_PERFETTO_TOOLS_DIR + PERFETTO_BINARY
 LARGE_FILE_SIZE = 1024 * 1024 * 1024 * 4  # 4 GiB
@@ -62,6 +60,11 @@ class OpenUiUnitTest(unittest.TestCase):
 
     self.assertEqual(trace_processor_path, TORQ_TEMP_TRACE_PROCESSOR)
     self.assertEqual(terminal_output.getvalue(), "")
+    # Downloaded into the user's own directory, without a shell.
+    self.assertTrue(
+        TORQ_TEMP_TRACE_PROCESSOR.startswith(os.path.expanduser("~") + "/"))
+    for call in mock_subprocess_run.call_args_list:
+      self.assertFalse(call.kwargs["shell"])
 
   @mock.patch.dict(
       os.environ, {"ANDROID_BUILD_TOP": ANDROID_BUILD_TOP}, clear=True)

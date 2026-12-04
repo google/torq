@@ -26,7 +26,7 @@ from .base import ValidationError
 from .handle_input import HandleInput
 from .utils import path_exists, wait_for_process_or_ctrl_c, wait_for_output, run_subprocess
 
-TORQ_TEMP_DIR = "/tmp/.torq"
+TORQ_TEMP_DIR = os.path.join(os.path.expanduser("~"), ".cache", "torq")
 TRACE_PROCESSOR_BINARY = "/trace_processor"
 TORQ_TEMP_TRACE_PROCESSOR = TORQ_TEMP_DIR + TRACE_PROCESSOR_BINARY
 ANDROID_PERFETTO_TOOLS_DIR = "/external/perfetto/tools"
@@ -66,11 +66,12 @@ def download_trace_processor(path):
     return TORQ_TEMP_TRACE_PROCESSOR
 
   def download_accepted_callback():
-    run_subprocess(
-        ("mkdir -p %s && wget -P %s "
-         "https://get.perfetto.dev/trace_processor && chmod +x "
-         "%s/trace_processor" % (TORQ_TEMP_DIR, TORQ_TEMP_DIR, TORQ_TEMP_DIR)),
-        shell=True)
+    run_subprocess(["mkdir", "-p", "-m", "700", TORQ_TEMP_DIR])
+    run_subprocess([
+        "wget", "-O", TORQ_TEMP_TRACE_PROCESSOR,
+        "https://get.perfetto.dev/trace_processor"
+    ])
+    run_subprocess(["chmod", "+x", TORQ_TEMP_TRACE_PROCESSOR])
 
     if not path_exists(TORQ_TEMP_TRACE_PROCESSOR):
       print("Could not download perfetto scripts. Continuing.")

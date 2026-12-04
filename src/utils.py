@@ -100,18 +100,25 @@ def convert_simpleperf_to_gecko(simpleperf_scripts_dir, host_raw_trace_filename,
                                 host_gecko_trace_filename, symbols):
   expanded_symbols = os.path.expanduser(symbols)
   expanded_simpleperf_scripts_dir = os.path.expanduser(simpleperf_scripts_dir)
+  # Run the scripts without a shell and with only their own directory on
+  # PYTHONPATH. Appending to an unset PYTHONPATH would add an empty entry,
+  # which puts the current directory ahead of the standard library.
+  env = dict(os.environ, PYTHONPATH=expanded_simpleperf_scripts_dir)
   print("Building binary cache, please wait. If no samples were recorded,"
         " the trace will be empty.")
-  run_subprocess((
-      "export PYTHONPATH=$PYTHONPATH:%s && %s/binary_cache_builder.py -i %s -lib %s"
-      % (expanded_simpleperf_scripts_dir, expanded_simpleperf_scripts_dir,
-         host_raw_trace_filename, expanded_symbols)),
-                 shell=True)
-  run_subprocess((
-      "export PYTHONPATH=$PYTHONPATH:%s && %s/gecko_profile_generator.py -i %s > %s"
-      % (expanded_simpleperf_scripts_dir, expanded_simpleperf_scripts_dir,
-         host_raw_trace_filename, host_gecko_trace_filename)),
-                 shell=True)
+  run_subprocess([
+      sys.executable,
+      expanded_simpleperf_scripts_dir + "/binary_cache_builder.py", "-i",
+      host_raw_trace_filename, "-lib", expanded_symbols
+  ],
+                 env=env)
+  with open(host_gecko_trace_filename, "w") as gecko_trace_file:
+    run_subprocess([
+        sys.executable, expanded_simpleperf_scripts_dir +
+        "/gecko_profile_generator.py", "-i", host_raw_trace_filename
+    ],
+                   stdout=gecko_trace_file,
+                   env=env)
   if not path_exists(host_gecko_trace_filename):
     raise Exception("Gecko file was not created.")
 
