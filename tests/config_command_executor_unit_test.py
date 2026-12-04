@@ -703,6 +703,18 @@ class ConfigCommandExecutorUnitTest(unittest.TestCase):
         "\n\tProvide a filename with one of the supported file extensions: "
         "[.txtpb, .textproto, .textpb, .pbtxt].\n")
 
+  @mock.patch.object(subprocess, "run", autospec=True)
+  def test_config_pull_filepath_with_shell_metacharacters_error(
+      self, mock_subprocess_run):
+    run_cli("torq config pull default 'config;touch injected.txtpb'")
+
+    mock_subprocess_run.assert_not_called()
+    self.assertEqual(
+        self.stderr_output.getvalue(),
+        "File path 'config;touch injected.txtpb' contains characters that are"
+        " not allowed.\nSuggestion:\n\tUse only letters, digits, '_', '.', '/',"
+        " '~', '+' and '-' in the file path.\n")
+
 
 if __name__ == '__main__':
   unittest.main()

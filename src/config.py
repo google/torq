@@ -15,6 +15,7 @@
 #
 
 import argparse
+import re
 from pathlib import Path
 
 from .base import ANDROID_SDK_VERSION_T, Command, ValidationError
@@ -92,6 +93,13 @@ def verify_config_args(args):
       return None, ValidationError(
           ("File path '%s' is a directory." % args.file_path),
           "Provide a path to a file.")
+    # The file path is used in a shell command, so reject shell metacharacters.
+    if not re.fullmatch(r"[\w./~+-]+", str(args.file_path)):
+      return None, ValidationError(
+          ("File path '%s' contains characters that are not allowed." %
+           args.file_path),
+          ("Use only letters, digits, '_', '.', '/', '~', '+' and '-' in the"
+           " file path."))
 
   if args.config_subcommand != "list":
     args.runs = 1
