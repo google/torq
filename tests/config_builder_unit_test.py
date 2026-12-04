@@ -27,6 +27,13 @@ from tests.test_utils import generate_mock_completed_process, run_cli
 
 TEST_FAILURE_MSG = "Test failure."
 TEST_DUR_MS = 9000
+TEST_DELIMITER = "TORQ_CONFIG_test"
+# A custom config that would run commands if a shell interpreted it.
+CUSTOM_CONFIG_WITH_SHELL_SYNTAX = ("duration_ms: 9000\n"
+                                   "# $(echo command substitution ran >&2)\n"
+                                   "# `echo backticks ran >&2`\n"
+                                   "EOF\n"
+                                   "echo here-document ended early >&2\n")
 INVALID_DUR_MS = "invalid-dur-ms"
 ANDROID_SDK_VERSION_T = 33
 ANDROID_SDK_VERSION_S_V2 = 32
@@ -774,25 +781,31 @@ class ConfigBuilderUnitTest(unittest.TestCase):
     self.assertEqual(error, None)
     self.assertEqual(config, DEFAULT_TRIGGER_CONFIG)
 
+  @mock.patch("secrets.token_hex", return_value="test")
   @mock.patch("builtins.open",
               mock.mock_open(read_data=CUSTOM_CONFIG_9000_DUR_MS))
-  def test_build_custom_config_extracting_valid_dur_ms(self):
-    config, error = build_custom_config(self.command)
-
-    self.assertEqual(error, None)
-    self.assertEqual(config, f"<<EOF\n\n{CUSTOM_CONFIG_9000_DUR_MS}\n\n\nEOF")
-    self.assertEqual(self.command.dur_ms, TEST_DUR_MS)
-
-  @mock.patch(
-      "builtins.open",
-      mock.mock_open(read_data=CUSTOM_CONFIG_9000_DUR_MS_WITH_WHITE_SPACE))
-  def test_build_custom_config_extracting_valid_dur_ms_with_white_space(self):
+  def test_build_custom_config_extracting_valid_dur_ms(self, mock_token_hex):
     config, error = build_custom_config(self.command)
 
     self.assertEqual(error, None)
     self.assertEqual(
-        config,
-        (f"<<EOF\n\n{CUSTOM_CONFIG_9000_DUR_MS_WITH_WHITE_SPACE}\n\n\nEOF"))
+        config, f"<<'{TEST_DELIMITER}'\n\n{CUSTOM_CONFIG_9000_DUR_MS}\n\n\n"
+        f"{TEST_DELIMITER}")
+    self.assertEqual(self.command.dur_ms, TEST_DUR_MS)
+
+  @mock.patch("secrets.token_hex", return_value="test")
+  @mock.patch(
+      "builtins.open",
+      mock.mock_open(read_data=CUSTOM_CONFIG_9000_DUR_MS_WITH_WHITE_SPACE))
+  def test_build_custom_config_extracting_valid_dur_ms_with_white_space(
+      self, mock_token_hex):
+    config, error = build_custom_config(self.command)
+
+    self.assertEqual(error, None)
+    self.assertEqual(config,
+                     (f"<<'{TEST_DELIMITER}'\n\n"
+                      f"{CUSTOM_CONFIG_9000_DUR_MS_WITH_WHITE_SPACE}\n\n\n"
+                      f"{TEST_DELIMITER}"))
     self.assertEqual(self.command.dur_ms, TEST_DUR_MS)
 
   @mock.patch("builtins.open",
@@ -810,17 +823,33 @@ class ConfigBuilderUnitTest(unittest.TestCase):
                      ("Make sure the perfetto config passed via arguments has a"
                       " valid duration_ms value."))
 
+  @mock.patch("secrets.token_hex", return_value="test")
   @mock.patch("builtins.open",
               mock.mock_open(read_data=CUSTOM_CONFIG_NO_DUR_MS))
-  def test_build_custom_config_injecting_dur_ms(self):
+  def test_build_custom_config_injecting_dur_ms(self, mock_token_hex):
     duration_string = "duration_ms: " + str(self.command.dur_ms)
 
     config, error = build_custom_config(self.command)
 
     self.assertEqual(error, None)
-    self.assertEqual(
-        config,
-        (f"<<EOF\n\n{CUSTOM_CONFIG_NO_DUR_MS}\n{duration_string}\n\nEOF"))
+    self.assertEqual(config,
+                     (f"<<'{TEST_DELIMITER}'\n\n{CUSTOM_CONFIG_NO_DUR_MS}"
+                      f"\n{duration_string}\n\n{TEST_DELIMITER}"))
+
+  def test_build_custom_config_is_not_interpreted_by_the_shell(self):
+    with mock.patch("builtins.open",
+                    mock.mock_open(read_data=CUSTOM_CONFIG_WITH_SHELL_SYNTAX)):
+      config, error = build_custom_config(self.command)
+
+    # Feed the config to a real shell the way torq does: the shell must not
+    # run anything in it or end it early.
+    output = subprocess.run(["sh", "-c", "cat " + config],
+                            capture_output=True,
+                            text=True,
+                            check=True)
+    self.assertEqual(error, None)
+    self.assertIn(CUSTOM_CONFIG_WITH_SHELL_SYNTAX, output.stdout)
+    self.assertEqual(output.stderr, "")
 
   @mock.patch.object(builtins, "open")
   def test_build_custom_config_parsing_error(self, mock_open_file):
