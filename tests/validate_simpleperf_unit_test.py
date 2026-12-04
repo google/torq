@@ -14,18 +14,25 @@
 # limitations under the License.
 #
 
+import base64
 import builtins
+import hashlib
+import shutil
+import tempfile
 import unittest
 import os
-import subprocess
 from unittest import mock
 from src.torq import verify_args
-from tests.test_utils import generate_mock_completed_process, parse_cli
+from src.validate_simpleperf import SIMPLEPERF_URL
+from tests.test_utils import parse_cli
 
-TORQ_TEMP_DIR = "/tmp/.torq"
 ANDROID_BUILD_TOP = "/folder"
 ANDROID_PRODUCT_OUT = "/folder/out/product/seahawk"
 SYMBOLS_PATH = "/folder/symbols"
+TEST_SCRIPT_CONTENT = b"print('simpleperf script')\n"
+TEST_SIMPLEPERF_FILES = {
+    "script.py": hashlib.sha256(TEST_SCRIPT_CONTENT).hexdigest()
+}
 
 
 class ValidateSimpleperfUnitTest(unittest.TestCase):
@@ -133,50 +140,56 @@ class ValidateSimpleperfUnitTest(unittest.TestCase):
         "(<ANDROID_BUILD_TOP>/out/target/"
         "product/<TARGET>).")
 
+  def download_scripts(self, mock_urlopen, served_content):
+    """Runs verify_args with simpleperf downloads served from a mock."""
+    temp_dir = tempfile.mkdtemp()
+    self.addCleanup(shutil.rmtree, temp_dir)
+    scripts_dir = os.path.join(temp_dir, "simpleperf")
+    mock_urlopen.return_value.__enter__.return_value.read.return_value = (
+        base64.b64encode(served_content))
+    args = parse_cli("torq -p simpleperf --symbols %s" % temp_dir)
+    with mock.patch("src.validate_simpleperf.TORQ_TEMP_DIR", scripts_dir):
+      args, error = verify_args(args)
+    return scripts_dir, args, error
+
+  @mock.patch.dict(os.environ, {}, clear=True)
   @mock.patch.dict(
-      os.environ, {"ANDROID_PRODUCT_OUT": ANDROID_PRODUCT_OUT}, clear=True)
-  @mock.patch.object(os.path, "exists", autospec=True)
-  @mock.patch.object(os.path, "isdir", autospec=True)
-  @mock.patch.object(subprocess, "run", autospec=True)
+      "src.validate_simpleperf.SIMPLEPERF_FILES",
+      TEST_SIMPLEPERF_FILES,
+      clear=True)
+  @mock.patch("urllib.request.urlopen")
   @mock.patch.object(builtins, "input")
   def test_create_parser_successfully_download_scripts(self, mock_input,
-                                                       mock_subprocess_run,
-                                                       mock_isdir, mock_exists):
-    mock_isdir.return_value = True
+                                                       mock_urlopen):
     mock_input.return_value = "y"
-    mock_exists.side_effect = [False, True, True, True, True]
-    mock_subprocess_run.return_value = generate_mock_completed_process()
-    args = parse_cli("torq -p simpleperf")
 
-    args, error = verify_args(args)
+    scripts_dir, args, error = self.download_scripts(mock_urlopen,
+                                                     TEST_SCRIPT_CONTENT)
 
     self.assertEqual(error, None)
-    self.assertEqual(args.symbols, ANDROID_PRODUCT_OUT)
-    self.assertEqual(args.simpleperf_scripts_dir, TORQ_TEMP_DIR)
+    self.assertEqual(args.simpleperf_scripts_dir, scripts_dir)
+    mock_urlopen.assert_called_once_with(
+        SIMPLEPERF_URL % "script.py", timeout=60)
+    with open(os.path.join(scripts_dir, "script.py"), "rb") as f:
+      self.assertEqual(f.read(), TEST_SCRIPT_CONTENT)
 
+  @mock.patch.dict(os.environ, {}, clear=True)
   @mock.patch.dict(
-      os.environ, {"ANDROID_BUILD_TOP": ANDROID_BUILD_TOP}, clear=True)
-  @mock.patch.object(os.path, "exists", autospec=True)
-  @mock.patch.object(os.path, "isdir", autospec=True)
-  @mock.patch.object(subprocess, "run", autospec=True)
+      "src.validate_simpleperf.SIMPLEPERF_FILES",
+      TEST_SIMPLEPERF_FILES,
+      clear=True)
+  @mock.patch("urllib.request.urlopen")
   @mock.patch.object(builtins, "input")
-  def test_create_parser_failed_to_download_scripts(self, mock_input,
-                                                    mock_subprocess_run,
-                                                    mock_isdir, mock_exists):
-    mock_isdir.return_value = True
+  def test_create_parser_downloaded_script_fails_checksum(
+      self, mock_input, mock_urlopen):
     mock_input.return_value = "y"
-    mock_exists.side_effect = [False, False, False]
-    mock_subprocess_run.return_value = generate_mock_completed_process()
-    args = parse_cli("torq -p simpleperf --symbols %s" % SYMBOLS_PATH)
 
     with self.assertRaises(Exception) as e:
-      args, error = verify_args(args)
+      self.download_scripts(mock_urlopen, b"import os; os.system('evil')")
 
     self.assertEqual(
-        str(e.exception), "Error while downloading simpleperf scripts. Try "
-        "again or set $ANDROID_BUILD_TOP to your android root "
-        "path and make sure you have $ANDROID_BUILD_TOP/system"
-        "/extras/simpleperf/scripts downloaded.")
+        str(e.exception), "The downloaded simpleperf file 'script.py' failed"
+        " checksum verification.")
 
   @mock.patch.dict(
       os.environ, {"ANDROID_BUILD_TOP": ANDROID_BUILD_TOP}, clear=True)
