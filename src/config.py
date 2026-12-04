@@ -152,11 +152,10 @@ def execute_show_or_pull_command(command, device):
          }, "y").handle_input():
       print("Operation cancelled.")
       return None
-    with open(command.file_path, "w") as f:
-      f.write(config)
+    run_subprocess(("cat > %s %s" % (command.file_path, config)), shell=True)
     print("The config has been saved to '%s'." % command.file_path)
   else:
-    print(config.strip())
+    print("\n".join(config.strip().split("\n")[2:-2]))
   return None
 
 
