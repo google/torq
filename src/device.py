@@ -118,12 +118,20 @@ class Device(ABC):
 
   @abstractmethod
   def set_traced_relay(self, relay_port, machine_name=None):
+    """Configures traced_relay, or disables it when relay_port is None.
+
+    Returns a ValidationError on failure, or None on success.
+    """
     raise NotImplementedError
 
   @abstractmethod
   def set_traced_producer_relay_port(self,
                                      relay_producer_port,
                                      machine_name=None):
+    """Configures traced's relay producer port, or disables it if None.
+
+    Returns a ValidationError on failure, or None on success.
+    """
     raise NotImplementedError
 
 
@@ -250,7 +258,7 @@ class AndroidDevice(Device):
           "The traced_relay binary exists but lacks executable permissions. Skipping VM unified tracing configuration."
       )
 
-    if machine_name is not None:
+    if machine_name:
       self.set_prop(TRACED_MACHINE_NAME_PROP, machine_name)
     if len(self.get_prop(TRACED_HYPERVISOR_PROP)) == 0:
       # Traced_relay can only be used in virtualized environments,
@@ -267,7 +275,7 @@ class AndroidDevice(Device):
                                      machine_name=None):
     self.set_prop(TRACED_ENABLE_PROP, "0")
     if relay_producer_port is not None:
-      if machine_name is not None:
+      if machine_name:
         self.set_prop(TRACED_MACHINE_NAME_PROP, machine_name)
       self.set_prop(TRACED_RELAY_PRODUCER_PORT_PROP, relay_producer_port)
     else:
@@ -497,6 +505,7 @@ class QnxDevice(Device):
         f"{QnxDevice.QNX_PATH_ENV}; traced_qnx_probes",
         stdout=DEVNULL,
         stderr=DEVNULL)
+    return None
 
   def set_traced_relay(self, relay_port, machine_name=None):
     self.kill_process("tracelogger")
@@ -524,3 +533,4 @@ class QnxDevice(Device):
         f"{QnxDevice.QNX_PATH_ENV}; traced_qnx_probes",
         stdout=DEVNULL,
         stderr=DEVNULL)
+    return None
