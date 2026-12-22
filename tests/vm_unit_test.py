@@ -17,10 +17,9 @@
 import io
 import unittest
 from contextlib import redirect_stderr
-from src.device import AndroidDevice, OsCodes, QnxDevice
-from src.vm import (DEFAULT_IP_ADDR, TRACED_ENABLE_PROP,
-                    TRACED_MACHINE_NAME_PROP, TRACED_RELAY_PORT_PROP,
-                    TRACED_RELAY_PRODUCER_PORT_PROP, DEFAULT_VSOCK_ADDR)
+from src.base import ValidationError
+from src.device import AndroidDevice, QnxDevice
+from src.vm import DEFAULT_IP_ADDR, DEFAULT_VSOCK_ADDR
 from tests.test_utils import run_cli
 from unittest import mock
 
@@ -31,9 +30,11 @@ class VmUnitTest(unittest.TestCase):
 
   def setUp(self):
     self.mock_device = mock.create_autospec(AndroidDevice, instance=True)
-    self.mock_device.os.return_value = OsCodes.OS_ANDROID
+    self.mock_device.set_traced_relay.return_value = None
+    self.mock_device.set_traced_producer_relay_port.return_value = None
     self.mock_qnx_device = mock.create_autospec(QnxDevice, instance=True)
-    self.mock_qnx_device.os.return_value = OsCodes.OS_QNX
+    self.mock_qnx_device.set_traced_relay.return_value = None
+    self.mock_qnx_device.set_traced_producer_relay_port.return_value = None
     self.torq_get_device_patcher = mock.patch(
         'src.torq.get_device', autospec=True)
     self.mock_torq_get_device = self.torq_get_device_patcher.start()
@@ -55,10 +56,8 @@ class VmUnitTest(unittest.TestCase):
 
     self.mock_vm_get_device.assert_called_once_with(TEST_SERIAL, True)
 
-    self.mock_device.set_prop.assert_any_call(TRACED_RELAY_PRODUCER_PORT_PROP,
-                                              DEFAULT_VSOCK_ADDR)
-    # Assert the last call
-    self.mock_device.set_prop.assert_called_with(TRACED_ENABLE_PROP, "1")
+    self.mock_device.set_traced_producer_relay_port.assert_called_once_with(
+        DEFAULT_VSOCK_ADDR, None)
 
   def test_set_primary_with_machine_name(self):
 
@@ -66,12 +65,8 @@ class VmUnitTest(unittest.TestCase):
 
     self.mock_vm_get_device.assert_called_once_with(TEST_SERIAL, True)
 
-    self.mock_device.set_prop.assert_any_call(TRACED_MACHINE_NAME_PROP,
-                                              "machine_name")
-    self.mock_device.set_prop.assert_any_call(TRACED_RELAY_PRODUCER_PORT_PROP,
-                                              DEFAULT_VSOCK_ADDR)
-    # Assert the last call
-    self.mock_device.set_prop.assert_called_with(TRACED_ENABLE_PROP, "1")
+    self.mock_device.set_traced_producer_relay_port.assert_called_once_with(
+        DEFAULT_VSOCK_ADDR, "machine_name")
 
   def test_set_primary_with_tcp(self):
 
@@ -79,10 +74,8 @@ class VmUnitTest(unittest.TestCase):
 
     self.mock_vm_get_device.assert_called_once_with(TEST_SERIAL, True)
 
-    self.mock_device.set_prop.assert_any_call(TRACED_RELAY_PRODUCER_PORT_PROP,
-                                              DEFAULT_IP_ADDR)
-    # Assert the last call
-    self.mock_device.set_prop.assert_called_with(TRACED_ENABLE_PROP, "1")
+    self.mock_device.set_traced_producer_relay_port.assert_called_once_with(
+        DEFAULT_IP_ADDR, None)
 
   def test_set_primary_with_custom_vsock_addr(self):
 
@@ -92,10 +85,8 @@ class VmUnitTest(unittest.TestCase):
 
     self.mock_vm_get_device.assert_called_once_with(TEST_SERIAL, True)
 
-    self.mock_device.set_prop.assert_any_call(TRACED_RELAY_PRODUCER_PORT_PROP,
-                                              "vsock://-1:4000")
-    # Assert the last call
-    self.mock_device.set_prop.assert_called_with(TRACED_ENABLE_PROP, "1")
+    self.mock_device.set_traced_producer_relay_port.assert_called_once_with(
+        "vsock://-1:4000", None)
 
   def test_set_primary_with_custom_tcp_addr(self):
 
@@ -105,10 +96,8 @@ class VmUnitTest(unittest.TestCase):
 
     self.mock_vm_get_device.assert_called_once_with(TEST_SERIAL, True)
 
-    self.mock_device.set_prop.assert_any_call(TRACED_RELAY_PRODUCER_PORT_PROP,
-                                              "0.0.0.0:4000")
-    # Assert the last call
-    self.mock_device.set_prop.assert_called_with(TRACED_ENABLE_PROP, "1")
+    self.mock_device.set_traced_producer_relay_port.assert_called_once_with(
+        "0.0.0.0:4000", None)
 
   def test_primary_with_incorrect_name_format(self):
     tmp_stderr = io.StringIO()
@@ -161,10 +150,8 @@ class VmUnitTest(unittest.TestCase):
 
     self.mock_vm_get_device.assert_called_once_with(TEST_SERIAL, True)
 
-    self.mock_device.set_prop.assert_any_call(TRACED_RELAY_PORT_PROP,
-                                              "vsock://4:30001")
-    # Assert the last call
-    self.mock_device.set_prop.assert_called_with(TRACED_ENABLE_PROP, "2")
+    self.mock_device.set_traced_relay.assert_called_once_with(
+        "vsock://4:30001", None)
 
   def test_set_secondary_with_machine_name(self):
 
@@ -174,12 +161,8 @@ class VmUnitTest(unittest.TestCase):
 
     self.mock_vm_get_device.assert_called_once_with(TEST_SERIAL, True)
 
-    self.mock_device.set_prop.assert_any_call(TRACED_MACHINE_NAME_PROP,
-                                              "guest_name")
-    self.mock_device.set_prop.assert_any_call(TRACED_RELAY_PORT_PROP,
-                                              "vsock://4:30001")
-    # Assert the last call
-    self.mock_device.set_prop.assert_called_with(TRACED_ENABLE_PROP, "2")
+    self.mock_device.set_traced_relay.assert_called_once_with(
+        "vsock://4:30001", "guest_name")
 
   def test_set_secondary_with_ip(self):
 
@@ -187,10 +170,8 @@ class VmUnitTest(unittest.TestCase):
 
     self.mock_vm_get_device.assert_called_once_with(TEST_SERIAL, True)
 
-    self.mock_device.set_prop.assert_any_call(TRACED_RELAY_PORT_PROP,
-                                              "0.0.0.0:30001")
-    # Assert the last call
-    self.mock_device.set_prop.assert_called_with(TRACED_ENABLE_PROP, "2")
+    self.mock_device.set_traced_relay.assert_called_once_with(
+        "0.0.0.0:30001", None)
 
   def test_multiple_secondary_without_primary_address(self):
     tmp_stderr = io.StringIO()
@@ -241,16 +222,99 @@ class VmUnitTest(unittest.TestCase):
     self.mock_vm_get_device.assert_any_call("test-serial2", True)
 
     # Assert the primary machine
-    self.mock_device.set_prop.assert_any_call(TRACED_MACHINE_NAME_PROP, "main")
-    self.mock_device.set_prop.assert_any_call(TRACED_RELAY_PRODUCER_PORT_PROP,
-                                              "vsock://-1:30001")
+    self.mock_device.set_traced_producer_relay_port.assert_called_once_with(
+        "vsock://-1:30001", "main")
 
     # Assert the secondary machine
-    self.mock_device.set_prop.assert_any_call(TRACED_MACHINE_NAME_PROP, "guest")
-    self.mock_device.set_prop.assert_any_call(TRACED_RELAY_PORT_PROP,
-                                              "vsock://4:30001")
-    # Assert the last call
-    self.mock_device.set_prop.assert_called_with(TRACED_ENABLE_PROP, "2")
+    self.mock_device.set_traced_relay.assert_called_once_with(
+        "vsock://4:30001", "guest")
+
+  def test_vm_relay_producer_enable(self):
+
+    run_cli(f"torq --serial {TEST_SERIAL} vm relay-producer enable")
+
+    self.mock_torq_get_device.assert_called_once_with(TEST_SERIAL, False)
+    self.mock_device.root_device.assert_called_once()
+    self.mock_device.set_traced_producer_relay_port.assert_called_once_with(
+        DEFAULT_VSOCK_ADDR, None)
+
+  def test_vm_relay_producer_enable_custom_address(self):
+
+    run_cli(
+        f"torq --serial {TEST_SERIAL} vm relay-producer enable --address 0.0.0.0:4000"
+    )
+
+    self.mock_torq_get_device.assert_called_once_with(TEST_SERIAL, False)
+    self.mock_device.root_device.assert_called_once()
+    self.mock_device.set_traced_producer_relay_port.assert_called_once_with(
+        "0.0.0.0:4000", None)
+
+  def test_vm_relay_producer_disable(self):
+
+    run_cli(f"torq --serial {TEST_SERIAL} vm relay-producer disable")
+
+    self.mock_torq_get_device.assert_called_once_with(TEST_SERIAL, False)
+    self.mock_device.root_device.assert_called_once()
+    self.mock_device.set_traced_producer_relay_port.assert_called_once_with(
+        None)
+
+  def test_vm_traced_relay_enable(self):
+
+    run_cli(
+        f"torq --serial {TEST_SERIAL} vm traced-relay enable vsock://4:30001")
+
+    self.mock_torq_get_device.assert_called_once_with(TEST_SERIAL, False)
+    self.mock_device.root_device.assert_called_once()
+    self.mock_device.set_traced_relay.assert_called_once_with(
+        "vsock://4:30001", None)
+
+  def test_vm_traced_relay_disable(self):
+
+    run_cli(f"torq --serial {TEST_SERIAL} vm traced-relay disable")
+
+    self.mock_torq_get_device.assert_called_once_with(TEST_SERIAL, False)
+    self.mock_device.root_device.assert_called_once()
+    self.mock_device.set_traced_relay.assert_called_once_with(None)
+
+  def test_vm_traced_relay_enable_error(self):
+    self.mock_device.set_traced_relay.return_value = ValidationError(
+        "traced_relay error", "fix suggestion")
+    tmp_stderr = io.StringIO()
+
+    with redirect_stderr(tmp_stderr):
+      run_cli(
+          f"torq --serial {TEST_SERIAL} vm traced-relay enable vsock://4:30001")
+
+    output = tmp_stderr.getvalue()
+    self.assertIn("traced_relay error", output)
+    self.assertIn("fix suggestion", output)
+
+  def test_vm_configure_propagates_relay_producer_error(self):
+    self.mock_device.set_traced_producer_relay_port.return_value = (
+        ValidationError("relay producer error", None))
+    tmp_stderr = io.StringIO()
+
+    with redirect_stderr(tmp_stderr):
+      run_cli(f"torq vm configure --primary-cid 4 --primary {TEST_SERIAL} "
+              "--secondary test-serial2")
+
+    output = tmp_stderr.getvalue()
+    self.assertIn("relay producer error", output)
+    self.mock_device.set_traced_relay.assert_not_called()
+
+  def test_vm_configure_propagates_traced_relay_error(self):
+    self.mock_device.set_traced_relay.return_value = ValidationError(
+        "traced_relay error", "fix suggestion")
+    tmp_stderr = io.StringIO()
+
+    with redirect_stderr(tmp_stderr):
+      run_cli("torq vm configure --primary-cid 4 --secondary s1 --secondary s2")
+
+    output = tmp_stderr.getvalue()
+    self.assertIn("traced_relay error", output)
+    self.assertIn("fix suggestion", output)
+    self.mock_device.set_traced_relay.assert_called_once_with(
+        "vsock://4:30001", None)
 
   def test_set_primary_qnx(self):
     self.mock_vm_get_device.return_value = (self.mock_qnx_device, None)

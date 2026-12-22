@@ -23,7 +23,7 @@ import time
 
 from pathlib import Path
 from contextlib import redirect_stderr, redirect_stdout
-from src.device import AndroidDevice
+from src.device import AndroidDevice, TRACED_RELAY_FILE
 from src.shell import AdbShell
 from tests.test_utils import run_cli, adb_create_user, adb_delete_user, adb_set_enforce
 from perfetto.batch_trace_processor.api import BatchTraceProcessor
@@ -49,7 +49,6 @@ BTP_QUERY = {
 }
 
 DUR_TOLERANCE = 0.1
-TRACED_RELAY_FILE = "/system/bin/traced_relay"
 
 
 class TorqIntegrationTest(unittest.TestCase):
