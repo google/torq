@@ -140,11 +140,15 @@ class ValidateSimpleperfUnitTest(unittest.TestCase):
         "(<ANDROID_BUILD_TOP>/out/target/"
         "product/<TARGET>).")
 
-  def download_scripts(self, mock_urlopen, served_content):
+  def download_scripts(self, mock_urlopen, served_content, cached_content=None):
     """Runs verify_args with simpleperf downloads served from a mock."""
     temp_dir = tempfile.mkdtemp()
     self.addCleanup(shutil.rmtree, temp_dir)
     scripts_dir = os.path.join(temp_dir, "simpleperf")
+    if cached_content is not None:
+      os.mkdir(scripts_dir)
+      with open(os.path.join(scripts_dir, "script.py"), "wb") as f:
+        f.write(cached_content)
     mock_urlopen.return_value.__enter__.return_value.read.return_value = (
         base64.b64encode(served_content))
     args = parse_cli("torq -p simpleperf --symbols %s" % temp_dir)
@@ -190,6 +194,29 @@ class ValidateSimpleperfUnitTest(unittest.TestCase):
     self.assertEqual(
         str(e.exception), "The downloaded simpleperf file 'script.py' failed"
         " checksum verification.")
+
+  @mock.patch.dict(os.environ, {}, clear=True)
+  @mock.patch.dict(
+      "src.validate_simpleperf.SIMPLEPERF_FILES",
+      TEST_SIMPLEPERF_FILES,
+      clear=True)
+  @mock.patch("urllib.request.urlopen")
+  @mock.patch.object(builtins, "input")
+  def test_create_parser_cached_script_fails_checksum(self, mock_input,
+                                                      mock_urlopen):
+    mock_input.return_value = "y"
+
+    scripts_dir, args, error = self.download_scripts(
+        mock_urlopen,
+        TEST_SCRIPT_CONTENT,
+        cached_content=b"import os; os.system('evil')")
+
+    # A script that was changed after it was downloaded is not used. It is
+    # downloaded again instead.
+    self.assertEqual(error, None)
+    mock_urlopen.assert_called_once()
+    with open(os.path.join(scripts_dir, "script.py"), "rb") as f:
+      self.assertEqual(f.read(), TEST_SCRIPT_CONTENT)
 
   @mock.patch.dict(
       os.environ, {"ANDROID_BUILD_TOP": ANDROID_BUILD_TOP}, clear=True)

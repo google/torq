@@ -16,6 +16,7 @@
 
 import argparse
 import enum
+import hashlib
 import os
 import signal
 import subprocess
@@ -64,6 +65,18 @@ def dir_exists(path: str):
   if path is None:
     return False
   return os.path.isdir(os.path.expanduser(path))
+
+
+def verify_checksum(path: str, sha256: str):
+  """
+  Returns True if the file at path has the given SHA-256. Used to check
+  downloaded files before torq runs them, in case they were changed after they
+  were downloaded.
+  """
+  if not path_exists(path):
+    return False
+  with open(path, "rb") as file:
+    return hashlib.sha256(file.read()).hexdigest() == sha256
 
 
 def extract_port(address):

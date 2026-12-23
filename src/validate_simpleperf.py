@@ -21,11 +21,12 @@ import sys
 import urllib.request
 from .base import ValidationError
 from .handle_input import HandleInput
-from .utils import path_exists, dir_exists, is_bazel
+from .utils import path_exists, dir_exists, is_bazel, verify_checksum
 
 # simpleperf's host scripts and native library are downloaded from a pinned
-# commit, and each file is checked against its SHA-256 before it is saved. To
-# update, set the new commit and replace each SHA-256 with the output of
+# commit. Each file is checked against its SHA-256 before it is saved, and
+# again on every run before it is used. To update, set the new commit and
+# replace each SHA-256 with the output of
 #   curl -s "<SIMPLEPERF_URL % file>" | base64 --decode | sha256sum
 SIMPLEPERF_COMMIT = "fc2494a2abd7ab21774d03deb09c1362bbb0bba8"
 SIMPLEPERF_URL = ("https://android.googlesource.com/platform/system/extras/+/"
@@ -144,5 +145,5 @@ def download_simpleperf_scripts():
 
 def temp_simpleperf_scripts_exist():
   return all(
-      path_exists(os.path.join(TORQ_TEMP_DIR, name))
-      for name in SIMPLEPERF_FILES)
+      verify_checksum(os.path.join(TORQ_TEMP_DIR, name), sha256)
+      for name, sha256 in SIMPLEPERF_FILES.items())

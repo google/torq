@@ -14,13 +14,15 @@
 # limitations under the License.
 #
 
+import hashlib
+import tempfile
 import unittest
 import subprocess
 import sys
 import os
 
 from unittest import mock
-from src.utils import convert_simpleperf_to_gecko
+from src.utils import convert_simpleperf_to_gecko, verify_checksum
 from tests.test_utils import create_parser_from_cli, generate_mock_completed_process
 
 TEST_SCRIPTS_DIR = "/scripts"
@@ -70,6 +72,21 @@ class UtilsUnitTest(unittest.TestCase):
                                   TEST_GECKO_TRACE, "/symbols")
 
     self.assertEqual(str(e.exception), "Gecko file was not created.")
+
+  def test_verify_checksum(self):
+    with tempfile.NamedTemporaryFile() as file:
+      file.write(b"script")
+      file.flush()
+      sha256 = hashlib.sha256(b"script").hexdigest()
+
+      self.assertTrue(verify_checksum(file.name, sha256))
+      self.assertFalse(verify_checksum(file.name + ".missing", sha256))
+
+      # A file that was changed after it was downloaded is rejected.
+      file.write(b" changed")
+      file.flush()
+
+      self.assertFalse(verify_checksum(file.name, sha256))
 
   def test_set_default_subparser(self):
     parser, error = create_parser_from_cli("torq --serial 0.0.0.0 -d 3000")
