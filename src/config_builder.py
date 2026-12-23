@@ -15,6 +15,7 @@
 #
 
 import argparse
+import secrets
 import textwrap
 from .base import ANDROID_SDK_VERSION_T, ValidationError
 
@@ -637,5 +638,10 @@ def build_custom_config(command):
     return None, ValidationError(
         ("Failed to parse custom perfetto-config on"
          " local file path: %s. %s" % (command.perfetto_config, str(e))), None)
-  config_string = f"<<EOF\n\n{file_content}\n{appended_duration}\n\nEOF"
+  # The config reaches perfetto through a shell here-document. Quote the
+  # delimiter so that nothing in the file is expanded by the shell, and make
+  # it unguessable so that no line in the file can end the here-document.
+  delimiter = "TORQ_CONFIG_" + secrets.token_hex(16)
+  config_string = (f"<<'{delimiter}'\n\n{file_content}\n{appended_duration}"
+                   f"\n\n{delimiter}")
   return config_string, None
