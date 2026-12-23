@@ -24,11 +24,22 @@ import subprocess
 import types
 from .base import ValidationError
 from .handle_input import HandleInput
-from .utils import path_exists, wait_for_process_or_ctrl_c, wait_for_output, run_subprocess
+from .utils import (path_exists, wait_for_process_or_ctrl_c, wait_for_output,
+                    run_subprocess, verify_checksum)
 
-TORQ_TEMP_DIR = "/tmp/.torq"
+TORQ_TEMP_DIR = os.path.join(os.path.expanduser("~"), ".cache", "torq")
 TRACE_PROCESSOR_BINARY = "/trace_processor"
 TORQ_TEMP_TRACE_PROCESSOR = TORQ_TEMP_DIR + TRACE_PROCESSOR_BINARY
+# Perfetto's trace_processor launcher script is downloaded from a pinned commit
+# (v60.0) and checked against its SHA-256 before it is saved and before every
+# run. The launcher checks the SHA-256 of the binary that it downloads. To
+# update, set the new commit and replace the SHA-256 with the output of
+#   curl -s "<TRACE_PROCESSOR_URL>" | sha256sum
+TRACE_PROCESSOR_URL = (
+    "https://raw.githubusercontent.com/google/perfetto/"
+    "404892c1af075116760cedc10b0045db66d043bf/tools/trace_processor")
+TRACE_PROCESSOR_SHA256 = (
+    "7a8f1d16857f6df4c5f114212710132406a308e32cb9172f9c8b717b67d6a7b9")
 ANDROID_PERFETTO_TOOLS_DIR = "/external/perfetto/tools"
 ANDROID_TRACE_PROCESSOR = ANDROID_PERFETTO_TOOLS_DIR + TRACE_PROCESSOR_BINARY
 LARGE_FILE_SIZE = 1024 * 1024 * 1024 * 4  # 4 GiB
@@ -62,19 +73,34 @@ def download_trace_processor(path):
   if (("ANDROID_BUILD_TOP" in os.environ and
        path_exists(os.environ["ANDROID_BUILD_TOP"] + ANDROID_TRACE_PROCESSOR))):
     return os.environ["ANDROID_BUILD_TOP"] + ANDROID_TRACE_PROCESSOR
-  if path_exists(TORQ_TEMP_TRACE_PROCESSOR):
+  if verify_checksum(TORQ_TEMP_TRACE_PROCESSOR, TRACE_PROCESSOR_SHA256):
     return TORQ_TEMP_TRACE_PROCESSOR
 
   def download_accepted_callback():
-    run_subprocess(
-        ("mkdir -p %s && wget -P %s "
-         "https://get.perfetto.dev/trace_processor && chmod +x "
-         "%s/trace_processor" % (TORQ_TEMP_DIR, TORQ_TEMP_DIR, TORQ_TEMP_DIR)),
-        shell=True)
-
-    if not path_exists(TORQ_TEMP_TRACE_PROCESSOR):
-      print("Could not download perfetto scripts. Continuing.")
-      return None
+    # Make sure that other users cannot place files in the cache directories.
+    # ~/.cache is shared with other programs, so its permissions are only
+    # changed if group or others can write to it. torq's own directory is
+    # always private.
+    cache_root = os.path.dirname(TORQ_TEMP_DIR)
+    os.makedirs(cache_root, mode=0o700, exist_ok=True)
+    if os.stat(cache_root).st_mode & 0o022:
+      os.chmod(cache_root, 0o700)
+    os.makedirs(TORQ_TEMP_DIR, mode=0o700, exist_ok=True)
+    os.chmod(TORQ_TEMP_DIR, 0o700)
+    # Download to a temporary file, so that an interrupted download or a file
+    # with the wrong checksum never ends up where torq would run it.
+    tmp_path = TORQ_TEMP_TRACE_PROCESSOR + ".tmp"
+    try:
+      run_subprocess(["wget", "-O", tmp_path, TRACE_PROCESSOR_URL])
+      if not verify_checksum(tmp_path, TRACE_PROCESSOR_SHA256):
+        raise Exception("The downloaded trace_processor failed checksum"
+                        " verification.")
+      run_subprocess(["chmod", "+x", tmp_path])
+      os.replace(tmp_path, TORQ_TEMP_TRACE_PROCESSOR)
+    except BaseException:
+      if os.path.exists(tmp_path):
+        os.remove(tmp_path)
+      raise
 
     return TORQ_TEMP_TRACE_PROCESSOR
 

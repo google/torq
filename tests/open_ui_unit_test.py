@@ -15,9 +15,13 @@
 #
 
 import builtins
+import hashlib
 import io
 from io import BytesIO
+import shutil
 import socketserver
+import stat
+import tempfile
 import unittest
 import subprocess
 import sys
@@ -25,65 +29,163 @@ import os
 import webbrowser
 from contextlib import redirect_stdout
 from unittest import mock
-from src.open_ui_utils import download_trace_processor, open_trace
+from src.open_ui_utils import TORQ_TEMP_TRACE_PROCESSOR, download_trace_processor, open_trace
 from tests.test_utils import generate_mock_completed_process, run_cli
 
 ANDROID_BUILD_TOP = "/main"
 TEST_FILE = "file.txtpb"
 TEST_FILE_WITH_SHELL_METACHARACTERS = "/tmp/trace;touch injected;.perfetto-trace"
-TORQ_TEMP_DIR = "/tmp/.torq"
 PERFETTO_BINARY = "/trace_processor"
-TORQ_TEMP_TRACE_PROCESSOR = TORQ_TEMP_DIR + PERFETTO_BINARY
 ANDROID_PERFETTO_TOOLS_DIR = "/external/perfetto/tools"
 ANDROID_TRACE_PROCESSOR = ANDROID_PERFETTO_TOOLS_DIR + PERFETTO_BINARY
 LARGE_FILE_SIZE = 1024 * 1024 * 1024 * 4  # 4 GiB
 WEB_UI_ADDRESS = "https://ui.perfetto.dev"
+TEST_TRACE_PROCESSOR = b"#!/usr/bin/env python3\n"
+
+
+def fake_wget(content):
+  """Returns a stand-in for subprocess.run in which wget saves content."""
+
+  def run(args, **kwargs):
+    if args[0] == "wget":
+      with open(args[2], "wb") as f:
+        f.write(content)
+    return generate_mock_completed_process()
+
+  return run
+
+
+def mode(path):
+  return stat.S_IMODE(os.stat(path).st_mode)
 
 
 class OpenUiUnitTest(unittest.TestCase):
 
+  def use_temp_cache_dir(self, cached_content=None):
+    """
+    Points the trace_processor download at a temporary ~/.cache directory that
+    other users can read but not write to, optionally with a trace_processor
+    already in it.
+    """
+    cache_dir = os.path.join(tempfile.mkdtemp(), ".cache")
+    self.addCleanup(shutil.rmtree, os.path.dirname(cache_dir))
+    torq_dir = os.path.join(cache_dir, "torq")
+    trace_processor = os.path.join(torq_dir, "trace_processor")
+    os.mkdir(cache_dir)
+    os.chmod(cache_dir, 0o755)
+    if cached_content is not None:
+      os.mkdir(torq_dir)
+      with open(trace_processor, "wb") as f:
+        f.write(cached_content)
+    for name, value in (("TORQ_TEMP_DIR", torq_dir),
+                        ("TORQ_TEMP_TRACE_PROCESSOR", trace_processor),
+                        ("TRACE_PROCESSOR_SHA256",
+                         hashlib.sha256(TEST_TRACE_PROCESSOR).hexdigest())):
+      patcher = mock.patch("src.open_ui_utils." + name, value)
+      patcher.start()
+      self.addCleanup(patcher.stop)
+    return trace_processor
+
   @mock.patch.dict(
       os.environ, {"ANDROID_BUILD_TOP": ANDROID_BUILD_TOP}, clear=True)
-  @mock.patch.object(os.path, "exists", autospec=True)
   @mock.patch.object(os.path, "getsize", autospec=True)
   @mock.patch.object(subprocess, "run", autospec=True)
   @mock.patch.object(builtins, "input")
   def test_download_trace_processor_successfully(self, mock_input,
                                                  mock_subprocess_run,
-                                                 mock_getsize, mock_exists):
+                                                 mock_getsize):
+    trace_processor = self.use_temp_cache_dir()
     mock_getsize.return_value = LARGE_FILE_SIZE
     mock_input.return_value = "y"
-    mock_exists.side_effect = [False, False, True]
-    mock_subprocess_run.return_value = generate_mock_completed_process()
+    mock_subprocess_run.side_effect = fake_wget(TEST_TRACE_PROCESSOR)
     terminal_output = io.StringIO()
     sys.stdout = terminal_output
 
     trace_processor_path = download_trace_processor(TEST_FILE)
 
-    self.assertEqual(trace_processor_path, TORQ_TEMP_TRACE_PROCESSOR)
+    self.assertEqual(trace_processor_path, trace_processor)
     self.assertEqual(terminal_output.getvalue(), "")
+    # Downloaded into the user's own directory, without a shell.
+    self.assertTrue(
+        TORQ_TEMP_TRACE_PROCESSOR.startswith(os.path.expanduser("~") + "/"))
+    for call in mock_subprocess_run.call_args_list:
+      self.assertFalse(call.kwargs["shell"])
+    # ~/.cache, which other users cannot write to, is left as it was. torq's
+    # own directory is private, and the temporary file has been moved into
+    # place.
+    torq_dir = os.path.dirname(trace_processor)
+    self.assertEqual([mode(os.path.dirname(torq_dir)),
+                      mode(torq_dir)], [0o755, 0o700])
+    self.assertEqual(os.listdir(torq_dir), ["trace_processor"])
 
   @mock.patch.dict(
       os.environ, {"ANDROID_BUILD_TOP": ANDROID_BUILD_TOP}, clear=True)
-  @mock.patch.object(os.path, "exists", autospec=True)
   @mock.patch.object(os.path, "getsize", autospec=True)
   @mock.patch.object(subprocess, "run", autospec=True)
   @mock.patch.object(builtins, "input")
-  def test_download_trace_processor_failed(self, mock_input,
-                                           mock_subprocess_run, mock_getsize,
-                                           mock_exists):
+  def test_download_trace_processor_fixes_cache_dir_permissions(
+      self, mock_input, mock_subprocess_run, mock_getsize):
     mock_getsize.return_value = LARGE_FILE_SIZE
     mock_input.return_value = "y"
-    mock_exists.side_effect = [False, False, False]
-    mock_subprocess_run.return_value = generate_mock_completed_process()
-    terminal_output = io.StringIO()
-    sys.stdout = terminal_output
+    mock_subprocess_run.side_effect = fake_wget(TEST_TRACE_PROCESSOR)
 
-    trace_processor_path = download_trace_processor(TEST_FILE)
+    for writable_by in (0o020, 0o002):
+      # Group or others can write to ~/.cache, and other users can read
+      # torq's own directory.
+      torq_dir = os.path.dirname(self.use_temp_cache_dir())
+      cache_dir = os.path.dirname(torq_dir)
+      os.mkdir(torq_dir)
+      os.chmod(torq_dir, 0o755)
+      os.chmod(cache_dir, 0o755 | writable_by)
 
-    self.assertEqual(trace_processor_path, None)
-    self.assertEqual(terminal_output.getvalue(),
-                     "Could not download perfetto scripts. Continuing.\n")
+      download_trace_processor(TEST_FILE)
+
+      self.assertEqual([mode(cache_dir), mode(torq_dir)], [0o700, 0o700])
+
+  @mock.patch.dict(
+      os.environ, {"ANDROID_BUILD_TOP": ANDROID_BUILD_TOP}, clear=True)
+  @mock.patch.object(os.path, "getsize", autospec=True)
+  @mock.patch.object(subprocess, "run", autospec=True)
+  @mock.patch.object(builtins, "input")
+  def test_download_trace_processor_fails_checksum(self, mock_input,
+                                                   mock_subprocess_run,
+                                                   mock_getsize):
+    trace_processor = self.use_temp_cache_dir()
+    mock_getsize.return_value = LARGE_FILE_SIZE
+    mock_input.return_value = "y"
+    mock_subprocess_run.side_effect = fake_wget(b"import os; os.system('evil')")
+
+    with self.assertRaises(Exception) as e:
+      download_trace_processor(TEST_FILE)
+
+    self.assertEqual(
+        str(e.exception),
+        "The downloaded trace_processor failed checksum verification.")
+    self.assertEqual(os.listdir(os.path.dirname(trace_processor)), [])
+
+  @mock.patch.dict(
+      os.environ, {"ANDROID_BUILD_TOP": ANDROID_BUILD_TOP}, clear=True)
+  @mock.patch.object(os.path, "getsize", autospec=True)
+  @mock.patch.object(subprocess, "run", autospec=True)
+  @mock.patch.object(builtins, "input")
+  def test_download_trace_processor_interrupted(self, mock_input,
+                                                mock_subprocess_run,
+                                                mock_getsize):
+    trace_processor = self.use_temp_cache_dir()
+    mock_getsize.return_value = LARGE_FILE_SIZE
+    mock_input.return_value = "y"
+
+    def interrupted_wget(args, **kwargs):
+      fake_wget(TEST_TRACE_PROCESSOR[:5])(args, **kwargs)
+      raise KeyboardInterrupt()
+
+    mock_subprocess_run.side_effect = interrupted_wget
+
+    with self.assertRaises(KeyboardInterrupt):
+      download_trace_processor(TEST_FILE)
+
+    # The partly downloaded file is not left behind.
+    self.assertEqual(os.listdir(os.path.dirname(trace_processor)), [])
 
   @mock.patch.dict(
       os.environ, {"ANDROID_BUILD_TOP": ANDROID_BUILD_TOP}, clear=True)
@@ -291,19 +393,34 @@ class OpenUiUnitTest(unittest.TestCase):
     self.assertEqual(terminal_output.getvalue(), "")
 
   @mock.patch.dict(os.environ, {}, clear=True)
-  @mock.patch.object(os.path, "exists", autospec=True)
   @mock.patch.object(os.path, "getsize", autospec=True)
-  def test_download_trace_processor_temp_scripts_exist(self, mock_getsize,
-                                                       mock_exists):
+  def test_download_trace_processor_temp_scripts_exist(self, mock_getsize):
+    trace_processor = self.use_temp_cache_dir(TEST_TRACE_PROCESSOR)
     mock_getsize.return_value = LARGE_FILE_SIZE
-    mock_exists.return_value = True
     terminal_output = io.StringIO()
     sys.stdout = terminal_output
 
     trace_processor_path = download_trace_processor(TEST_FILE)
 
-    self.assertEqual(trace_processor_path, TORQ_TEMP_TRACE_PROCESSOR)
+    self.assertEqual(trace_processor_path, trace_processor)
     self.assertEqual(terminal_output.getvalue(), "")
+
+  @mock.patch.dict(os.environ, {}, clear=True)
+  @mock.patch.object(os.path, "getsize", autospec=True)
+  @mock.patch.object(builtins, "input")
+  def test_download_trace_processor_temp_scripts_fail_checksum(
+      self, mock_input, mock_getsize):
+    self.use_temp_cache_dir(b"import os; os.system('evil')")
+    mock_getsize.return_value = LARGE_FILE_SIZE
+    mock_input.return_value = "n"
+    sys.stdout = io.StringIO()
+
+    trace_processor_path = download_trace_processor(TEST_FILE)
+
+    # A trace_processor that was changed after it was downloaded is not used.
+    # torq asks to download it again instead.
+    self.assertEqual(trace_processor_path, None)
+    mock_input.assert_called_once()
 
 
 if __name__ == '__main__':
