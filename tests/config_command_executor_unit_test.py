@@ -15,10 +15,11 @@
 #
 
 import builtins
-import unittest
+import io
+import os
 import subprocess
 import sys
-import io
+import unittest
 from pathlib import Path
 from unittest import mock
 from src.device import AndroidDevice, OsCodes
@@ -714,6 +715,47 @@ class ConfigCommandExecutorUnitTest(unittest.TestCase):
         "File path 'config;touch injected.txtpb' contains characters that are"
         " not allowed.\nSuggestion:\n\tUse only letters, digits, '_', '.', '/',"
         " '~', '+' and '-' in the file path.\n")
+
+  @mock.patch.object(subprocess, "run", autospec=True)
+  def test_config_pull_filepath_with_shell_metacharacters_before_suffix_check(
+      self, mock_subprocess_run):
+    run_cli("torq config pull default 'config.txtpb;touch injected'")
+
+    mock_subprocess_run.assert_not_called()
+    self.assertEqual(
+        self.stderr_output.getvalue(),
+        "File path 'config.txtpb;touch injected' contains characters that are"
+        " not allowed.\nSuggestion:\n\tUse only letters, digits, '_', '.', '/',"
+        " '~', '+' and '-' in the file path.\n")
+
+  @mock.patch.object(subprocess, "run", autospec=True)
+  def test_config_pull_filepath_with_non_ascii_characters_error(
+      self, mock_subprocess_run):
+    run_cli("torq config pull default 'config_é.txtpb'")
+
+    mock_subprocess_run.assert_not_called()
+    self.assertEqual(
+        self.stderr_output.getvalue(),
+        "File path 'config_é.txtpb' contains characters that are not allowed."
+        "\nSuggestion:\n\tUse only letters, digits, '_', '.', '/', '~', '+' and"
+        " '-' in the file path.\n")
+
+  @mock.patch.dict(os.environ, {"HOME": "/tmp/testuser"})
+  @mock.patch.object(Path, "is_dir", autospec=True, return_value=False)
+  @mock.patch.object(Path, "exists", autospec=True, return_value=False)
+  @mock.patch.object(subprocess, "run", autospec=True)
+  def test_config_pull_filepath_expands_tilde(self, mock_subprocess_run,
+                                              mock_exists, mock_is_dir):
+    mock_subprocess_run.return_value = generate_mock_completed_process()
+
+    run_cli("torq config pull default ~/config.txtpb")
+
+    self.assertEqual(self.stderr_output.getvalue(), "")
+    self.assertEqual(
+        self.stdout_output.getvalue(),
+        "The config has been saved to '/tmp/testuser/config.txtpb'.\n")
+    self.assertTrue(mock_subprocess_run.call_args[0][0].startswith(
+        "cat > /tmp/testuser/config.txtpb "))
 
 
 if __name__ == '__main__':
