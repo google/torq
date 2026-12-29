@@ -23,7 +23,8 @@ from unittest import mock
 from src.config_builder import (build_default_config, build_custom_config,
                                 build_lightweight_config, build_memory_config)
 from src.profiler import DEFAULT_DUR_MS, ProfilerCommand
-from tests.test_utils import generate_mock_completed_process, run_cli
+from tests.test_utils import (generate_mock_completed_process, parameterized,
+                              run_cli)
 
 TEST_FAILURE_MSG = "Test failure."
 TEST_DUR_MS = 9000
@@ -529,6 +530,16 @@ CUSTOM_CONFIG_INVALID_DUR_MS = f'''\
 duration_ms: {INVALID_DUR_MS}
 {COMMON_CONFIG_ENDING_STRING}'''
 
+CUSTOM_CONFIG_ZERO_DUR_MS = f'''\
+{COMMON_CUSTOM_CONFIG_BEGINNING_STRING}
+duration_ms: 0
+{COMMON_CONFIG_ENDING_STRING}'''
+
+CUSTOM_CONFIG_COMMENTED_DUR_MS = f'''\
+{COMMON_CUSTOM_CONFIG_BEGINNING_STRING}
+# duration_ms: 0
+{COMMON_CONFIG_ENDING_STRING}'''
+
 CUSTOM_CONFIG_NO_DUR_MS = f'''\
 {COMMON_CUSTOM_CONFIG_BEGINNING_STRING}
 
@@ -785,6 +796,8 @@ class ConfigBuilderUnitTest(unittest.TestCase):
   @mock.patch("builtins.open",
               mock.mock_open(read_data=CUSTOM_CONFIG_9000_DUR_MS))
   def test_build_custom_config_extracting_valid_dur_ms(self, mock_token_hex):
+    self.command.dur_ms = None
+
     config, error = build_custom_config(self.command)
 
     self.assertEqual(error, None)
@@ -799,6 +812,8 @@ class ConfigBuilderUnitTest(unittest.TestCase):
       mock.mock_open(read_data=CUSTOM_CONFIG_9000_DUR_MS_WITH_WHITE_SPACE))
   def test_build_custom_config_extracting_valid_dur_ms_with_white_space(
       self, mock_token_hex):
+    self.command.dur_ms = None
+
     config, error = build_custom_config(self.command)
 
     self.assertEqual(error, None)
@@ -811,6 +826,8 @@ class ConfigBuilderUnitTest(unittest.TestCase):
   @mock.patch("builtins.open",
               mock.mock_open(read_data=CUSTOM_CONFIG_INVALID_DUR_MS))
   def test_build_custom_config_extracting_invalid_dur_ms_error(self):
+    self.command.dur_ms = None
+
     config, error = build_custom_config(self.command)
 
     self.assertNotEqual(error, None)
@@ -822,6 +839,23 @@ class ConfigBuilderUnitTest(unittest.TestCase):
     self.assertEqual(error.suggestion,
                      ("Make sure the perfetto config passed via arguments has a"
                       " valid duration_ms value."))
+
+  @parameterized([CUSTOM_CONFIG_9000_DUR_MS, CUSTOM_CONFIG_ZERO_DUR_MS])
+  def test_build_custom_config_dur_ms_conflict_error(self, custom_config):
+    with mock.patch("builtins.open", mock.mock_open(read_data=custom_config)):
+      config, error = build_custom_config(self.command)
+
+    self.assertEqual(config, None)
+    self.assertNotEqual(error, None)
+    self.assertEqual(
+        error.message,
+        ("Command is invalid because --dur-ms cannot be passed when custom"
+         " perfetto-config %s already specifies a duration_ms field." %
+         self.command.perfetto_config))
+    self.assertEqual(
+        error.suggestion,
+        ("Remove --dur-ms from the command or remove the duration_ms field"
+         " from %s." % self.command.perfetto_config))
 
   @mock.patch("secrets.token_hex", return_value="test")
   @mock.patch("builtins.open",
@@ -836,7 +870,36 @@ class ConfigBuilderUnitTest(unittest.TestCase):
                      (f"<<'{TEST_DELIMITER}'\n\n{CUSTOM_CONFIG_NO_DUR_MS}"
                       f"\n{duration_string}\n\n{TEST_DELIMITER}"))
 
+  @mock.patch("secrets.token_hex", return_value="test")
+  @mock.patch("builtins.open",
+              mock.mock_open(read_data=CUSTOM_CONFIG_COMMENTED_DUR_MS))
+  def test_build_custom_config_commented_dur_ms_injecting_cli_dur_ms(
+      self, mock_token_hex):
+    duration_string = "duration_ms: " + str(self.command.dur_ms)
+
+    config, error = build_custom_config(self.command)
+
+    self.assertEqual(error, None)
+    self.assertEqual(
+        config, (f"<<'{TEST_DELIMITER}'\n\n{CUSTOM_CONFIG_COMMENTED_DUR_MS}"
+                 f"\n{duration_string}\n\n{TEST_DELIMITER}"))
+
+  @mock.patch("secrets.token_hex", return_value="test")
+  @mock.patch("builtins.open",
+              mock.mock_open(read_data=CUSTOM_CONFIG_NO_DUR_MS))
+  def test_build_custom_config_no_dur_ms_indefinite(self, mock_token_hex):
+    self.command.dur_ms = None
+
+    config, error = build_custom_config(self.command)
+
+    self.assertEqual(error, None)
+    self.assertEqual(self.command.dur_ms, None)
+    self.assertEqual(
+        config, f"<<'{TEST_DELIMITER}'\n\n{CUSTOM_CONFIG_NO_DUR_MS}\n\n\n"
+        f"{TEST_DELIMITER}")
+
   def test_build_custom_config_is_not_interpreted_by_the_shell(self):
+    self.command.dur_ms = None
     with mock.patch("builtins.open",
                     mock.mock_open(read_data=CUSTOM_CONFIG_WITH_SHELL_SYNTAX)):
       config, error = build_custom_config(self.command)
