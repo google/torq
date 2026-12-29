@@ -92,6 +92,8 @@ def setup_cache_dir(torq_dir: str, *subdirs: str):
     for part in pathlib.Path(subdir).parts:
       if part in ("", "."):
         continue
+      if part in ("..", os.sep):
+        raise ValueError(f"Invalid cache subdirectory component: {subdir!r}")
       current = os.path.join(current, part)
       os.makedirs(current, mode=0o700, exist_ok=True)
       os.chmod(current, 0o700)

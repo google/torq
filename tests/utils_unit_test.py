@@ -127,6 +127,11 @@ class UtilsUnitTest(unittest.TestCase):
       self.assertEqual(stat.S_IMODE(os.stat(torq_dir).st_mode), 0o700)
       self.assertEqual(stat.S_IMODE(os.stat(nested).st_mode), 0o700)
 
+    # Path traversal and absolute subdirectory components are rejected.
+    for invalid_subdir in ("..", "simpleperf/../other", "/abs"):
+      with self.assertRaises(ValueError):
+        setup_cache_dir(torq_dir, invalid_subdir)
+
   def test_set_default_subparser(self):
     parser, error = create_parser_from_cli("torq --serial 0.0.0.0 -d 3000")
 
