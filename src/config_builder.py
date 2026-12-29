@@ -616,13 +616,21 @@ def build_custom_config(command):
   file_content = ""
   duration_prefix = "duration_ms:"
   appended_duration = ""
-  if command.dur_ms is not None:
+  cli_dur_ms_set = command.dur_ms is not None
+  if cli_dur_ms_set:
     appended_duration = duration_prefix + " " + str(command.dur_ms)
   try:
     with open(command.perfetto_config, "r") as file:
       for line in file:
         stripped_line = line.strip()
         if stripped_line.startswith(duration_prefix):
+          if cli_dur_ms_set:
+            return None, ValidationError(
+                ("Command is invalid because --dur-ms cannot be passed when"
+                 " custom perfetto-config %s already specifies a duration_ms"
+                 " field." % command.perfetto_config),
+                ("Remove --dur-ms from the command or remove the duration_ms"
+                 " field from %s." % command.perfetto_config))
           duration = stripped_line[len(duration_prefix):].strip()
           appended_duration = ""
           command.dur_ms = int(duration)
