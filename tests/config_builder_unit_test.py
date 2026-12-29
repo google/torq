@@ -23,7 +23,8 @@ from unittest import mock
 from src.config_builder import (build_default_config, build_custom_config,
                                 build_lightweight_config, build_memory_config)
 from src.profiler import DEFAULT_DUR_MS, ProfilerCommand
-from tests.test_utils import generate_mock_completed_process, run_cli
+from tests.test_utils import (generate_mock_completed_process, parameterized,
+                              run_cli)
 
 TEST_FAILURE_MSG = "Test failure."
 TEST_DUR_MS = 9000
@@ -839,27 +840,10 @@ class ConfigBuilderUnitTest(unittest.TestCase):
                      ("Make sure the perfetto config passed via arguments has a"
                       " valid duration_ms value."))
 
-  @mock.patch("builtins.open",
-              mock.mock_open(read_data=CUSTOM_CONFIG_9000_DUR_MS))
-  def test_build_custom_config_dur_ms_conflict_error(self):
-    config, error = build_custom_config(self.command)
-
-    self.assertEqual(config, None)
-    self.assertNotEqual(error, None)
-    self.assertEqual(
-        error.message,
-        ("Command is invalid because --dur-ms cannot be passed when custom"
-         " perfetto-config %s already specifies a duration_ms field." %
-         self.command.perfetto_config))
-    self.assertEqual(
-        error.suggestion,
-        ("Remove --dur-ms from the command or remove the duration_ms field"
-         " from %s." % self.command.perfetto_config))
-
-  @mock.patch("builtins.open",
-              mock.mock_open(read_data=CUSTOM_CONFIG_ZERO_DUR_MS))
-  def test_build_custom_config_dur_ms_conflict_with_zero_duration_error(self):
-    config, error = build_custom_config(self.command)
+  @parameterized([CUSTOM_CONFIG_9000_DUR_MS, CUSTOM_CONFIG_ZERO_DUR_MS])
+  def test_build_custom_config_dur_ms_conflict_error(self, custom_config):
+    with mock.patch("builtins.open", mock.mock_open(read_data=custom_config)):
+      config, error = build_custom_config(self.command)
 
     self.assertEqual(config, None)
     self.assertNotEqual(error, None)
