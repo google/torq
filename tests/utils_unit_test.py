@@ -14,40 +14,123 @@
 # limitations under the License.
 #
 
+import hashlib
+import shutil
+import stat
+import tempfile
 import unittest
 import subprocess
+import sys
 import os
 
 from unittest import mock
-from src.utils import convert_simpleperf_to_gecko
+from src.utils import convert_simpleperf_to_gecko, setup_cache_dir, verify_checksum
 from tests.test_utils import create_parser_from_cli, generate_mock_completed_process
+
+TEST_SCRIPTS_DIR = "/scripts"
+TEST_RAW_TRACE = "/path/trace;touch injected;.data"
+TEST_GECKO_TRACE = "/path/trace $(touch injected).json"
 
 
 class UtilsUnitTest(unittest.TestCase):
 
+  @mock.patch("src.utils.open", new_callable=mock.mock_open, create=True)
   @mock.patch.object(subprocess, "run", autospec=True)
   @mock.patch.object(os.path, "exists", autospec=True)
   def test_convert_simpleperf_to_gecko_success(self, mock_exists,
-                                               mock_subprocess_run):
+                                               mock_subprocess_run, mock_open):
     mock_exists.return_value = True
     mock_subprocess_run.return_value = generate_mock_completed_process()
 
-    # No exception is expected to be thrown
-    convert_simpleperf_to_gecko("/scripts", "/path/file.data",
-                                "/path/file.json", "/symbols")
+    convert_simpleperf_to_gecko(TEST_SCRIPTS_DIR, TEST_RAW_TRACE,
+                                TEST_GECKO_TRACE, "/symbols")
 
+    # The scripts run without a shell, with only their own directory on
+    # PYTHONPATH, and each path is passed as a single argument.
+    builder_call, generator_call = mock_subprocess_run.call_args_list
+    self.assertEqual(builder_call.args[0], [
+        sys.executable, "/scripts/binary_cache_builder.py", "-i",
+        TEST_RAW_TRACE, "-lib", "/symbols"
+    ])
+    self.assertEqual(generator_call.args[0], [
+        sys.executable, "/scripts/gecko_profile_generator.py", "-i",
+        TEST_RAW_TRACE
+    ])
+    for call in (builder_call, generator_call):
+      self.assertFalse(call.kwargs["shell"])
+      self.assertEqual(call.kwargs["env"]["PYTHONPATH"], TEST_SCRIPTS_DIR)
+    mock_open.assert_called_once_with(TEST_GECKO_TRACE, "wb")
+
+  @mock.patch("src.utils.open", new_callable=mock.mock_open, create=True)
   @mock.patch.object(subprocess, "run", autospec=True)
   @mock.patch.object(os.path, "exists", autospec=True)
   def test_convert_simpleperf_to_gecko_failure(self, mock_exists,
-                                               mock_subprocess_run):
+                                               mock_subprocess_run, mock_open):
     mock_exists.return_value = False
     mock_subprocess_run.return_value = generate_mock_completed_process()
 
     with self.assertRaises(Exception) as e:
-      convert_simpleperf_to_gecko("/scripts", "/path/file.data",
-                                  "/path/file.json", "/symbols")
+      convert_simpleperf_to_gecko(TEST_SCRIPTS_DIR, TEST_RAW_TRACE,
+                                  TEST_GECKO_TRACE, "/symbols")
 
-      self.assertEqual(str(e.exception), "Gecko file was not created.")
+    self.assertEqual(str(e.exception), "Gecko file was not created.")
+
+  def test_verify_checksum(self):
+    temp_dir = tempfile.mkdtemp()
+    self.addCleanup(shutil.rmtree, temp_dir)
+    file_path = os.path.join(temp_dir, "script.py")
+    with open(file_path, "wb") as file:
+      file.write(b"script")
+    sha256 = hashlib.sha256(b"script").hexdigest()
+
+    self.assertTrue(verify_checksum(file_path, sha256))
+    self.assertFalse(verify_checksum(file_path + ".missing", sha256))
+    # Directories and None are rejected instead of raising.
+    self.assertFalse(verify_checksum(temp_dir, sha256))
+    self.assertFalse(verify_checksum(None, sha256))
+    # Leading '~' is expanded before checking and opening the file.
+    with mock.patch.dict(os.environ, {"HOME": temp_dir}):
+      self.assertTrue(verify_checksum("~/script.py", sha256))
+
+    # A file that was changed after it was downloaded is rejected.
+    with open(file_path, "ab") as file:
+      file.write(b" changed")
+
+    self.assertFalse(verify_checksum(file_path, sha256))
+
+  def test_setup_cache_dir(self):
+    temp_dir = tempfile.mkdtemp()
+    self.addCleanup(shutil.rmtree, temp_dir)
+    cache_dir = os.path.join(temp_dir, ".cache")
+    torq_dir = os.path.join(cache_dir, "torq")
+    os.mkdir(cache_dir)
+    os.chmod(cache_dir, 0o755)
+
+    nested = setup_cache_dir(torq_dir, "simpleperf", "bin/linux")
+
+    self.assertEqual(nested, os.path.join(torq_dir, "simpleperf", "bin",
+                                          "linux"))
+    self.assertEqual(stat.S_IMODE(os.stat(cache_dir).st_mode), 0o755)
+    for path in (torq_dir, os.path.join(torq_dir, "simpleperf"),
+                 os.path.join(torq_dir, "simpleperf", "bin"), nested):
+      self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o700)
+
+    # Group- or world-writable cache roots and permissive torq dirs are fixed.
+    for writable_by in (0o020, 0o002):
+      os.chmod(cache_dir, 0o755 | writable_by)
+      os.chmod(torq_dir, 0o755)
+      os.chmod(nested, 0o755)
+
+      setup_cache_dir(torq_dir, "simpleperf", "bin/linux")
+
+      self.assertEqual(stat.S_IMODE(os.stat(cache_dir).st_mode), 0o700)
+      self.assertEqual(stat.S_IMODE(os.stat(torq_dir).st_mode), 0o700)
+      self.assertEqual(stat.S_IMODE(os.stat(nested).st_mode), 0o700)
+
+    # Path traversal and absolute subdirectory components are rejected.
+    for invalid_subdir in ("..", "simpleperf/../other", "/abs"):
+      with self.assertRaises(ValueError):
+        setup_cache_dir(torq_dir, invalid_subdir)
 
   def test_set_default_subparser(self):
     parser, error = create_parser_from_cli("torq --serial 0.0.0.0 -d 3000")
