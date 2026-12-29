@@ -24,10 +24,10 @@ import subprocess
 import types
 from .base import ValidationError
 from .handle_input import HandleInput
-from .utils import (path_exists, wait_for_process_or_ctrl_c, wait_for_output,
-                    run_subprocess, verify_checksum)
+from .utils import (TORQ_TEMP_DIR, path_exists, wait_for_process_or_ctrl_c,
+                    wait_for_output, run_subprocess, setup_cache_dir,
+                    verify_checksum)
 
-TORQ_TEMP_DIR = os.path.join(os.path.expanduser("~"), ".cache", "torq")
 TRACE_PROCESSOR_BINARY = "/trace_processor"
 TORQ_TEMP_TRACE_PROCESSOR = TORQ_TEMP_DIR + TRACE_PROCESSOR_BINARY
 # Perfetto's trace_processor launcher script is downloaded from a pinned commit
@@ -77,16 +77,7 @@ def download_trace_processor(path):
     return TORQ_TEMP_TRACE_PROCESSOR
 
   def download_accepted_callback():
-    # Make sure that other users cannot place files in the cache directories.
-    # ~/.cache is shared with other programs, so its permissions are only
-    # changed if group or others can write to it. torq's own directory is
-    # always private.
-    cache_root = os.path.dirname(TORQ_TEMP_DIR)
-    os.makedirs(cache_root, mode=0o700, exist_ok=True)
-    if os.stat(cache_root).st_mode & 0o022:
-      os.chmod(cache_root, 0o700)
-    os.makedirs(TORQ_TEMP_DIR, mode=0o700, exist_ok=True)
-    os.chmod(TORQ_TEMP_DIR, 0o700)
+    setup_cache_dir(TORQ_TEMP_DIR)
     # Download to a temporary file, so that an interrupted download or a file
     # with the wrong checksum never ends up where torq would run it.
     tmp_path = TORQ_TEMP_TRACE_PROCESSOR + ".tmp"

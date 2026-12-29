@@ -189,14 +189,16 @@ class OpenUiUnitTest(unittest.TestCase):
 
   @mock.patch.dict(
       os.environ, {"ANDROID_BUILD_TOP": ANDROID_BUILD_TOP}, clear=True)
+  @mock.patch.object(os.path, "isfile", autospec=True)
   @mock.patch.object(os.path, "exists", autospec=True)
   @mock.patch.object(os.path, "getsize", autospec=True)
   @mock.patch.object(builtins, "input")
   def test_download_trace_processor_wrong_input(self, mock_input, mock_getsize,
-                                                mock_exists):
+                                                mock_exists, mock_isfile):
     mock_getsize.return_value = LARGE_FILE_SIZE
     mock_input.return_value = "bad-input"
-    mock_exists.side_effect = [False, False]
+    mock_exists.return_value = False
+    mock_isfile.return_value = False
     terminal_output = io.StringIO()
     sys.stdout = terminal_output
 
@@ -211,14 +213,16 @@ class OpenUiUnitTest(unittest.TestCase):
 
   @mock.patch.dict(
       os.environ, {"ANDROID_BUILD_TOP": ANDROID_BUILD_TOP}, clear=True)
+  @mock.patch.object(os.path, "isfile", autospec=True)
   @mock.patch.object(os.path, "exists", autospec=True)
   @mock.patch.object(os.path, "getsize", autospec=True)
   @mock.patch.object(builtins, "input")
   def test_download_trace_processor_refused(self, mock_input, mock_getsize,
-                                            mock_exists):
+                                            mock_exists, mock_isfile):
     mock_getsize.return_value = LARGE_FILE_SIZE
     mock_input.return_value = "n"
-    mock_exists.side_effect = [False, False]
+    mock_exists.return_value = False
+    mock_isfile.return_value = False
     terminal_output = io.StringIO()
     sys.stdout = terminal_output
 

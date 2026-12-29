@@ -21,7 +21,8 @@ import sys
 import urllib.request
 from .base import ValidationError
 from .handle_input import HandleInput
-from .utils import path_exists, dir_exists, is_bazel, verify_checksum
+from .utils import (TORQ_TEMP_DIR, path_exists, dir_exists, is_bazel,
+                    setup_cache_dir, verify_checksum)
 
 # simpleperf's host scripts and native library are downloaded from a pinned
 # commit. Each file is checked against its SHA-256 before it is saved, and
@@ -51,15 +52,14 @@ else:
       "b27416a7d235a03f70bf04200f30abb1819ce10bbfbbce0bd00abef979bd9653")
 # A per-user directory: unlike a shared /tmp directory, other users cannot
 # place files in it for torq to run.
-TORQ_TEMP_DIR = os.path.join(
-    os.path.expanduser("~"), ".cache", "torq",
-    "simpleperf-" + SIMPLEPERF_COMMIT[:12])
+SIMPLEPERF_TEMP_DIR = os.path.join(TORQ_TEMP_DIR,
+                                   "simpleperf-" + SIMPLEPERF_COMMIT[:12])
 SIMPLEPERF_SCRIPTS_DIR = "/system/extras/simpleperf/scripts"
 BUILDER_SCRIPT = SIMPLEPERF_SCRIPTS_DIR + "/binary_cache_builder.py"
 
 
 def verify_simpleperf_args(args):
-  args.simpleperf_scripts_dir = TORQ_TEMP_DIR
+  args.simpleperf_scripts_dir = SIMPLEPERF_TEMP_DIR
   if not is_bazel() and ("ANDROID_BUILD_TOP" in os.environ and
                          path_exists(os.environ["ANDROID_BUILD_TOP"] +
                                      BUILDER_SCRIPT)):
@@ -88,7 +88,7 @@ def verify_simpleperf_args(args):
           "(<ANDROID_BUILD_TOP>/out/target/product/<TARGET>).")
     args.symbols = os.environ["ANDROID_PRODUCT_OUT"]
 
-  if args.simpleperf_scripts_dir != TORQ_TEMP_DIR or temp_simpleperf_scripts_exist(
+  if args.simpleperf_scripts_dir != SIMPLEPERF_TEMP_DIR or temp_simpleperf_scripts_exist(
   ):
     return args, None
 
@@ -107,6 +107,9 @@ def download_simpleperf_scripts():
                      "downloaded.")
 
   def download_accepted_callback():
+    torq_dir = os.path.dirname(SIMPLEPERF_TEMP_DIR)
+    simpleperf_subdir = os.path.basename(SIMPLEPERF_TEMP_DIR)
+    setup_cache_dir(torq_dir, simpleperf_subdir)
     for name, sha256 in SIMPLEPERF_FILES.items():
       with urllib.request.urlopen(
           SIMPLEPERF_URL % name, timeout=60) as response:
@@ -114,11 +117,20 @@ def download_simpleperf_scripts():
       if hashlib.sha256(content).hexdigest() != sha256:
         raise Exception("The downloaded simpleperf file '%s' failed checksum"
                         " verification." % name)
-      path = os.path.join(TORQ_TEMP_DIR, name)
-      os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
-      with open(path + ".tmp", "wb") as file:
-        file.write(content)
-      os.replace(path + ".tmp", path)
+      path = os.path.join(SIMPLEPERF_TEMP_DIR, name)
+      rel_dir = os.path.dirname(name)
+      if rel_dir:
+        setup_cache_dir(torq_dir, simpleperf_subdir, rel_dir)
+      tmp_path = path + ".tmp"
+      try:
+        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "wb") as file:
+          file.write(content)
+        os.replace(tmp_path, path)
+      except BaseException:
+        if os.path.exists(tmp_path):
+          os.remove(tmp_path)
+        raise
 
     if not temp_simpleperf_scripts_exist():
       raise Exception("Error while downloading simpleperf scripts. Try again "
@@ -135,7 +147,7 @@ def download_simpleperf_scripts():
                        "with the simpleperf directory. To use "
                        "simpleperf, torq will download simpleperf "
                        "scripts to '%s'. Are you ok with this download?"
-                       " [Y/n]: " % TORQ_TEMP_DIR),
+                       " [Y/n]: " % SIMPLEPERF_TEMP_DIR),
                       fail_suggestion, {
                           "y": download_accepted_callback,
                           "n": rejected_callback
@@ -145,5 +157,5 @@ def download_simpleperf_scripts():
 
 def temp_simpleperf_scripts_exist():
   return all(
-      verify_checksum(os.path.join(TORQ_TEMP_DIR, name), sha256)
+      verify_checksum(os.path.join(SIMPLEPERF_TEMP_DIR, name), sha256)
       for name, sha256 in SIMPLEPERF_FILES.items())

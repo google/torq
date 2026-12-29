@@ -32,6 +32,9 @@ POLLING_INTERVAL_SECS = 0.5
 # File constants
 TEXTPROTO_FILE_EXTENSIONS = [".txtpb", ".textproto", ".textpb", ".pbtxt"]
 
+# Cache constants
+TORQ_TEMP_DIR = os.path.join(os.path.expanduser("~"), ".cache", "torq")
+
 # Perfetto constants
 PERFETTO_DEVICE_FOLDER = "/data/misc/perfetto-traces"
 PERFETTO_TRACE_FILE = PERFETTO_DEVICE_FOLDER + "/trace.perfetto-trace"
@@ -67,15 +70,46 @@ def dir_exists(path: str):
   return os.path.isdir(os.path.expanduser(path))
 
 
+def setup_cache_dir(torq_dir: str, *subdirs: str):
+  """
+  Creates torq_dir and any nested subdirs with private (0o700) permissions so
+  other users cannot place files in them. torq_dir's parent (typically ~/.cache)
+  is shared with other programs, so its permissions are only changed to 0o700 if
+  group or others can write to it.
+  """
+  torq_dir = os.path.normpath(os.path.expanduser(torq_dir))
+  cache_root = os.path.dirname(torq_dir)
+  if cache_root:
+    os.makedirs(cache_root, mode=0o700, exist_ok=True)
+    if os.stat(cache_root).st_mode & 0o022:
+      os.chmod(cache_root, 0o700)
+  os.makedirs(torq_dir, mode=0o700, exist_ok=True)
+  os.chmod(torq_dir, 0o700)
+  current = torq_dir
+  for subdir in subdirs:
+    if not subdir:
+      continue
+    for part in pathlib.Path(subdir).parts:
+      if part in ("", "."):
+        continue
+      current = os.path.join(current, part)
+      os.makedirs(current, mode=0o700, exist_ok=True)
+      os.chmod(current, 0o700)
+  return current
+
+
 def verify_checksum(path: str, sha256: str):
   """
   Returns True if the file at path has the given SHA-256. Used to check
   downloaded files before torq runs them, in case they were changed after they
   were downloaded.
   """
-  if not path_exists(path):
+  if path is None:
     return False
-  with open(path, "rb") as file:
+  expanded_path = os.path.expanduser(path)
+  if not os.path.isfile(expanded_path):
+    return False
+  with open(expanded_path, "rb") as file:
     return hashlib.sha256(file.read()).hexdigest() == sha256
 
 
@@ -125,7 +159,7 @@ def convert_simpleperf_to_gecko(simpleperf_scripts_dir, host_raw_trace_filename,
       host_raw_trace_filename, "-lib", expanded_symbols
   ],
                  env=env)
-  with open(host_gecko_trace_filename, "w") as gecko_trace_file:
+  with open(host_gecko_trace_filename, "wb") as gecko_trace_file:
     run_subprocess([
         sys.executable, expanded_simpleperf_scripts_dir +
         "/gecko_profile_generator.py", "-i", host_raw_trace_filename
