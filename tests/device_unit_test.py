@@ -62,14 +62,6 @@ ANDROID_SDK_VERSION_T = 33
 class DeviceUnitTest(unittest.TestCase):
 
   @staticmethod
-  def subprocess_output(first_return_value, polling_return_value):
-    # Mocking the return value of a call to adb root and the return values of
-    # many followup calls to adb devices
-    yield first_return_value
-    while True:
-      yield polling_return_value
-
-  @staticmethod
   def mock_users(returncode=0):
     return mock.create_autospec(
         subprocess.CompletedProcess,
@@ -440,7 +432,7 @@ class DeviceUnitTest(unittest.TestCase):
 
   @mock.patch.object(subprocess, "run", autospec=True)
   def test_get_all_users_success(self, mock_subprocess_run):
-    mock_subprocess_run.return_value = self.mock_users()
+    mock_subprocess_run.return_value = DeviceUnitTest.mock_users()
 
     users = AndroidDevice(AdbShell(TEST_DEVICE_SERIAL)).get_all_users()
 
@@ -458,7 +450,7 @@ class DeviceUnitTest(unittest.TestCase):
 
   @mock.patch.object(subprocess, "run", autospec=True)
   def test_user_exists_success(self, mock_subprocess_run):
-    mock_subprocess_run.return_value = self.mock_users()
+    mock_subprocess_run.return_value = DeviceUnitTest.mock_users()
     device = AndroidDevice(AdbShell(TEST_DEVICE_SERIAL))
 
     error = device.user_exists(TEST_USER_ID_1)
@@ -468,7 +460,7 @@ class DeviceUnitTest(unittest.TestCase):
   @mock.patch.object(subprocess, "run", autospec=True)
   def test_user_exists_and_user_does_not_exist_failure(self,
                                                        mock_subprocess_run):
-    mock_subprocess_run.return_value = self.mock_users()
+    mock_subprocess_run.return_value = DeviceUnitTest.mock_users()
     device = AndroidDevice(AdbShell(TEST_DEVICE_SERIAL))
 
     error = device.user_exists(TEST_USER_ID_3)
@@ -916,7 +908,7 @@ class DeviceUnitTest(unittest.TestCase):
 
   @mock.patch.object(subprocess, "run", autospec=True)
   def test_get_packages_success(self, mock_subprocess_run):
-    mock_subprocess_run.return_value = self.mock_packages()
+    mock_subprocess_run.return_value = DeviceUnitTest.mock_packages()
     device = AndroidDevice(AdbShell(TEST_DEVICE_SERIAL))
 
     packages = device.get_packages()

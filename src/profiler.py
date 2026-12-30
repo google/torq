@@ -509,7 +509,7 @@ class ProfilerCommand(Command):
       case "user-switch":
         return self.validate_user_switch(device)
       case "boot":
-        return self.validate_boot(device)
+        return ProfilerCommand.validate_boot(device)
       case "app-startup":
         return self.validate_app_startup(device)
 
@@ -594,7 +594,8 @@ class ProfilerCommandExecutor(CommandExecutor):
     android_sdk_version = ANDROID_SDK_VERSION_T
     if device.os() == OsCodes.OS_ANDROID:
       android_sdk_version = device.get_android_sdk_version()
-    config, error = self.create_config(command, android_sdk_version)
+    config, error = ProfilerCommandExecutor.create_config(
+        command, android_sdk_version)
     if error is not None:
       return error
     error = self.prepare_device(command, device, config)
