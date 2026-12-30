@@ -23,7 +23,8 @@ import time
 import pathlib
 from contextlib import redirect_stderr
 from unittest import mock
-from src.base import ValidationError
+from src.base import (ANDROID_SDK_VERSION_S, ANDROID_SDK_VERSION_T,
+                      PERFETTO_VERSION_WITH_MULTI_VM_SUPPORT, ValidationError)
 from src.device import AndroidDevice, OsCodes, QnxDevice
 from src.profiler import (DEFAULT_DUR_MS, DEFAULT_OUT_DIR, get_executor,
                           ProfilerCommand)
@@ -44,8 +45,6 @@ TEST_PACKAGE_1 = "test-package-1"
 TEST_PACKAGE_2 = "test-package-2"
 TEST_PACKAGE_3 = "test-package-3"
 TEST_DURATION = 0
-ANDROID_SDK_VERSION_S = 32
-ANDROID_SDK_VERSION_T = 33
 
 
 class ProfilerCommandExecutorUnitTest(unittest.TestCase):
@@ -69,6 +68,8 @@ class ProfilerCommandExecutorUnitTest(unittest.TestCase):
     self.mock_device.setup_perfetto.return_value = None
     self.mock_device.get_android_sdk_version.return_value = (
         ANDROID_SDK_VERSION_T)
+    self.mock_device.get_perfetto_version.return_value = (
+        PERFETTO_VERSION_WITH_MULTI_VM_SUPPORT)
     self.mock_device.create_directory.return_value = None
     self.mock_device.id.return_value = TEST_SERIAL
     self.mock_device.is_headless_system_user_mode.return_value = False
@@ -324,6 +325,21 @@ class ProfilerCommandExecutorUnitTest(unittest.TestCase):
     self.assertEqual(str(e.exception), TEST_ERROR_MSG)
     self.assertEqual(self.mock_device.pull_file.call_count, 1)
 
+  @mock.patch.object(subprocess, "run", autospec=True)
+  @mock.patch.object(os.path, "exists", autospec=True)
+  def test_execute_simpleperf_does_not_query_perfetto_version(
+      self, mock_exists, mock_run):
+    self.setUpSubtest("simpleperf")
+    mock_exists.return_value = True
+    mock_run.return_value = generate_mock_completed_process()
+    self.mock_device.start_simpleperf_trace.return_value = self.mock_process
+    self.mock_device.pull_file.return_value = True
+
+    error = self.executor.execute(self.command, self.mock_device)
+
+    self.assertEqual(error, None)
+    self.mock_device.get_perfetto_version.assert_not_called()
+
 
 class UserSwitchCommandExecutorUnitTest(unittest.TestCase):
 
@@ -351,6 +367,8 @@ class UserSwitchCommandExecutorUnitTest(unittest.TestCase):
     self.mock_device.setup_perfetto.return_value = None
     self.mock_device.get_android_sdk_version.return_value = (
         ANDROID_SDK_VERSION_T)
+    self.mock_device.get_perfetto_version.return_value = (
+        PERFETTO_VERSION_WITH_MULTI_VM_SUPPORT)
     self.mock_device.get_current_user.side_effect = lambda: self.current_user
     self.mock_device.create_directory.return_value = None
     self.mock_device.id.return_value = TEST_SERIAL
@@ -570,6 +588,8 @@ class BootCommandExecutorUnitTest(unittest.TestCase):
     self.mock_device.setup_perfetto.return_value = None
     self.mock_device.get_android_sdk_version.return_value = (
         ANDROID_SDK_VERSION_T)
+    self.mock_device.get_perfetto_version.return_value = (
+        PERFETTO_VERSION_WITH_MULTI_VM_SUPPORT)
     self.mock_device.id.return_value = TEST_SERIAL
     self.mock_poll_patcher = mock.patch(
         'src.profiler.poll_is_task_completed', return_value=True)
@@ -711,6 +731,8 @@ class AppStartupExecutorUnitTest(unittest.TestCase):
     self.mock_device.setup_perfetto.return_value = None
     self.mock_device.get_android_sdk_version.return_value = (
         ANDROID_SDK_VERSION_T)
+    self.mock_device.get_perfetto_version.return_value = (
+        PERFETTO_VERSION_WITH_MULTI_VM_SUPPORT)
     self.mock_device.create_directory.return_value = None
     self.mock_device.id.return_value = TEST_SERIAL
     self.mock_process = mock.Mock()
@@ -891,6 +913,8 @@ class ScriptCommandExecutorUnitTest(unittest.TestCase):
     self.mock_device.setup_perfetto.return_value = None
     self.mock_device.get_android_sdk_version.return_value = (
         ANDROID_SDK_VERSION_T)
+    self.mock_device.get_perfetto_version.return_value = (
+        PERFETTO_VERSION_WITH_MULTI_VM_SUPPORT)
     self.mock_device.id.return_value = TEST_SERIAL
     self.mock_process = mock.Mock()
     self.mock_process.is_running.return_value = False

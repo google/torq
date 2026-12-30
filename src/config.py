@@ -18,7 +18,8 @@ import argparse
 import re
 from pathlib import Path
 
-from .base import ANDROID_SDK_VERSION_T, Command, ValidationError
+from .base import (ANDROID_SDK_VERSION_T, Command,
+                   PERFETTO_VERSION_WITH_MULTI_VM_SUPPORT, ValidationError)
 from .config_builder import create_common_config_parser, PREDEFINED_PERFETTO_CONFIGS
 from .device import OsCodes
 from .handle_input import HandleInput
@@ -146,12 +147,15 @@ def create_config_command(args):
 
 def execute_show_or_pull_command(command, device):
   android_sdk_version = ANDROID_SDK_VERSION_T
-  if device is not None and device.os() == OsCodes.OS_ANDROID:
-    device.root_device()
-    android_sdk_version = device.get_android_sdk_version()
+  perfetto_version = PERFETTO_VERSION_WITH_MULTI_VM_SUPPORT
+  if device is not None:
+    if device.os() == OsCodes.OS_ANDROID:
+      device.root_device()
+      android_sdk_version = device.get_android_sdk_version()
+    perfetto_version = device.get_perfetto_version()
 
   config, error = PREDEFINED_PERFETTO_CONFIGS[command.config_name](
-      command, android_sdk_version)
+      command, android_sdk_version, perfetto_version)
 
   if error is not None:
     return error

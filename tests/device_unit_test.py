@@ -21,6 +21,7 @@ import os
 import subprocess
 from contextlib import redirect_stderr, redirect_stdout
 from unittest import mock
+from src.base import PERFETTO_VERSION_WITH_MULTI_VM_SUPPORT
 from src.device import (AndroidDevice, QnxDevice, TRACED_ENABLE_PROP,
                         TRACED_HYPERVISOR_PROP, TRACED_MACHINE_NAME_PROP,
                         TRACED_RELAY_FILE, TRACED_RELAY_PORT_PROP,
@@ -1108,6 +1109,43 @@ class DeviceUnitTest(unittest.TestCase):
 
     self.assertEqual(str(e.exception), TEST_FAILURE_MSG)
 
+  @parameterized([
+      (b'Perfetto v54.0 (N/A)\n', PERFETTO_VERSION_WITH_MULTI_VM_SUPPORT),
+      (b'Perfetto v54.1-deadbeef0 (deadbeef03c641e4b4ea9cf38e9b5696670175a9)\n',
+       (54, 1)),
+      (b'Perfetto v54 (N/A)\n', PERFETTO_VERSION_WITH_MULTI_VM_SUPPORT),
+      (b'Perfetto v0.0 (unknown)\n', (0, 0)),
+  ])
+  @mock.patch.object(subprocess, "run", autospec=True)
+  def test_get_perfetto_version_success(self, test_case, mock_subprocess_run):
+    version_output, expected_version = test_case
+    mock_subprocess_run.return_value = generate_mock_completed_process(
+        stdout_string=version_output)
+    device = AndroidDevice(AdbShell(TEST_DEVICE_SERIAL))
+
+    perfetto_version = device.get_perfetto_version()
+
+    self.assertEqual(perfetto_version, expected_version)
+
+  @mock.patch.object(subprocess, "run", autospec=True)
+  def test_get_perfetto_version_invalid_output(self, mock_subprocess_run):
+    mock_subprocess_run.return_value = generate_mock_completed_process(
+        stdout_string=b'unexpected output\n')
+    device = AndroidDevice(AdbShell(TEST_DEVICE_SERIAL))
+
+    with self.assertRaises(ValueError):
+      device.get_perfetto_version()
+
+  @mock.patch.object(subprocess, "run", autospec=True)
+  def test_get_perfetto_version_failure(self, mock_subprocess_run):
+    mock_subprocess_run.side_effect = TEST_EXCEPTION
+    device = AndroidDevice(AdbShell(TEST_DEVICE_SERIAL))
+
+    with self.assertRaises(Exception) as e:
+      device.get_perfetto_version()
+
+    self.assertEqual(str(e.exception), TEST_FAILURE_MSG)
+
   @mock.patch.object(subprocess, "run", autospec=True)
   def test_simpleperf_event_exists_success(self, mock_subprocess_run):
     mock_subprocess_run.return_value = (
@@ -1481,6 +1519,28 @@ class DeviceUnitTest(unittest.TestCase):
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL),
     ])
+
+  def test_qnx_get_perfetto_version_success(self):
+    mock_shell = mock.create_autospec(Shell, instance=True)
+    mock_shell.run.return_value = generate_mock_completed_process(
+        stdout_string=b"Perfetto v54.0-abcdef0 (abcdef0)\n")
+    device = QnxDevice(mock_shell)
+
+    perfetto_version = device.get_perfetto_version()
+
+    self.assertEqual(perfetto_version, PERFETTO_VERSION_WITH_MULTI_VM_SUPPORT)
+    mock_shell.run.assert_called_once_with(
+        [f"{QnxDevice.QNX_PATH_ENV}; perfetto --version"], capture_output=True)
+
+  def test_qnx_get_perfetto_version_failure(self):
+    mock_shell = mock.create_autospec(Shell, instance=True)
+    mock_shell.run.side_effect = TEST_EXCEPTION
+    device = QnxDevice(mock_shell)
+
+    with self.assertRaises(Exception) as e:
+      device.get_perfetto_version()
+
+    self.assertEqual(str(e.exception), TEST_FAILURE_MSG)
 
 
 if __name__ == '__main__':

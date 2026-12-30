@@ -22,16 +22,16 @@ import sys
 import unittest
 from pathlib import Path
 from unittest import mock
-from src.device import AndroidDevice, OsCodes
-from src.base import ValidationError
+from src.device import AndroidDevice, OsCodes, QnxDevice
+from src.base import (ANDROID_SDK_VERSION_S, ANDROID_SDK_VERSION_T,
+                      PERFETTO_VERSION_WITH_MULTI_VM_SUPPORT, ValidationError)
 from src.config import PREDEFINED_PERFETTO_CONFIGS
 from tests.test_utils import generate_adb_devices_result, generate_mock_completed_process, run_cli
 
 TEST_ERROR_MSG = "test-error"
 TEST_VALIDATION_ERROR = ValidationError(TEST_ERROR_MSG, None)
 TEST_SERIAL = "test-serial"
-ANDROID_SDK_VERSION_S = 32
-ANDROID_SDK_VERSION_T = 33
+OLD_PERFETTO_VERSION = (53, 0)
 
 TEST_DEFAULT_CONFIG = f'''\
 buffers: {{
@@ -188,6 +188,7 @@ write_into_file: true
 file_write_period_ms: 5000
 max_file_size_bytes: 100000000000
 flush_period_ms: 5000
+trace_all_machines: true
 incremental_state_config {{
   clear_period_ms: 5000
 }}
@@ -349,6 +350,7 @@ write_into_file: true
 file_write_period_ms: 5000
 max_file_size_bytes: 100000000000
 flush_period_ms: 5000
+trace_all_machines: true
 incremental_state_config {{
   clear_period_ms: 5000
 }}
@@ -503,9 +505,6 @@ data_sources {{
     target_buffer: 2
   }}
 }}
-
-trace_all_machines: true
-
 data_sources {{
   config {{
     name: "perfetto.metatrace"
@@ -518,6 +517,7 @@ write_into_file: true
 file_write_period_ms: 5000
 max_file_size_bytes: 100000000000
 flush_period_ms: 5000
+trace_all_machines: true
 incremental_state_config {{
   clear_period_ms: 5000
 }}
@@ -536,6 +536,8 @@ class ConfigCommandExecutorUnitTest(unittest.TestCase):
     self.mock_get_device.return_value = (self.mock_device, None)
     self.mock_device.get_android_sdk_version.return_value = (
         ANDROID_SDK_VERSION_T)
+    self.mock_device.get_perfetto_version.return_value = (
+        PERFETTO_VERSION_WITH_MULTI_VM_SUPPORT)
 
     self.stdout_output = io.StringIO()
     self.stderr_output = io.StringIO()
@@ -597,6 +599,29 @@ class ConfigCommandExecutorUnitTest(unittest.TestCase):
     self.assertEqual(self.stderr_output.getvalue(), "")
     self.assertEqual(self.stdout_output.getvalue(),
                      TEST_DEFAULT_CONFIG_OLD_ANDROID)
+
+  def test_config_show_old_perfetto_version(self):
+    self.mock_device.get_perfetto_version.return_value = OLD_PERFETTO_VERSION
+
+    run_cli("torq config show default")
+
+    self.assertEqual(self.stderr_output.getvalue(), "")
+    self.assertEqual(
+        self.stdout_output.getvalue(),
+        TEST_DEFAULT_CONFIG.replace("trace_all_machines: true\n", ""))
+
+  def test_config_show_qnx_device(self):
+    mock_qnx_device = mock.create_autospec(QnxDevice, instance=True)
+    mock_qnx_device.os.return_value = OsCodes.OS_QNX
+    mock_qnx_device.get_perfetto_version.return_value = (
+        PERFETTO_VERSION_WITH_MULTI_VM_SUPPORT)
+    self.mock_get_device.return_value = (mock_qnx_device, None)
+
+    run_cli("torq config show qnx")
+
+    self.assertEqual(self.stderr_output.getvalue(), "")
+    self.assertIn("trace_all_machines: true\n", self.stdout_output.getvalue())
+    mock_qnx_device.get_perfetto_version.assert_called_once()
 
   @mock.patch.object(subprocess, "run", autospec=True)
   def test_config_pull(self, mock_subprocess_run):

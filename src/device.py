@@ -15,6 +15,7 @@
 #
 
 import math
+import re
 from abc import ABC, abstractmethod
 from subprocess import DEVNULL
 from .base import ValidationError
@@ -31,6 +32,17 @@ TRACED_RELAY_PRODUCER_PORT_PROP = "traced.relay_producer_port"
 TRACED_RELAY_PORT_PROP = "traced_relay.relay_port"
 TRACED_HYPERVISOR_PROP = "ro.traced.hypervisor"
 TRACED_RELAY_FILE = "/system/bin/traced_relay"
+PERFETTO_VERSION_REGEX = re.compile(r"Perfetto\s+v(\d+)(?:\.(\d+))?")
+
+
+def _parse_perfetto_version(version_output):
+  match = PERFETTO_VERSION_REGEX.search(version_output)
+  if match is None:
+    raise ValueError(
+        f"Failed to parse Perfetto version from output: {version_output!r}")
+  major = int(match.group(1))
+  minor = int(match.group(2)) if match.group(2) is not None else 0
+  return (major, minor)
 
 
 def get_device(serial, is_device_required):
@@ -114,6 +126,10 @@ class Device(ABC):
 
   @abstractmethod
   def start_perfetto_trace(self, config):
+    raise NotImplementedError
+
+  @abstractmethod
+  def get_perfetto_version(self):
     raise NotImplementedError
 
   @abstractmethod
@@ -353,6 +369,11 @@ class AndroidDevice(Device):
   def get_android_sdk_version(self):
     return int(self.get_prop("ro.build.version.sdk"))
 
+  def get_perfetto_version(self):
+    output = self.shell.run(["shell", "perfetto", "--version"],
+                            capture_output=True)
+    return _parse_perfetto_version(output.stdout.decode("utf-8"))
+
   def create_directory(self, directory):
     self.shell.run(["shell", "mkdir", "-p", directory], capture_output=True)
     return None
@@ -478,6 +499,11 @@ class QnxDevice(Device):
         f"{PERFETTO_TRACE_FILE} " + config,
         stdout=DEVNULL,
         stderr=DEVNULL)
+
+  def get_perfetto_version(self):
+    output = self.shell.run([f"{QnxDevice.QNX_PATH_ENV}; perfetto --version"],
+                            capture_output=True)
+    return _parse_perfetto_version(output.stdout.decode("utf-8"))
 
   def set_traced_producer_relay_port(self,
                                      relay_producer_port,

@@ -17,7 +17,8 @@
 import argparse
 import secrets
 import textwrap
-from .base import ANDROID_SDK_VERSION_T, ValidationError
+from .base import (ANDROID_SDK_VERSION_T,
+                   PERFETTO_VERSION_WITH_MULTI_VM_SUPPORT, ValidationError)
 
 
 def create_ftrace_events_string(predefined_ftrace_events,
@@ -147,6 +148,7 @@ def create_trigger_config(trigger_names, trigger_mode, trigger_timeout_ms,
 
 def build_predefined_config(command,
                             android_sdk_version=None,
+                            perfetto_version=None,
                             predefined_ftrace_events=None,
                             sys_stats_events=None,
                             predefined_atrace_events=None,
@@ -377,6 +379,10 @@ def build_predefined_config(command,
     file_write_period_ms: 5000
     max_file_size_bytes: 100000000000
     flush_period_ms: 5000'''
+    if (perfetto_version is not None and
+        perfetto_version >= PERFETTO_VERSION_WITH_MULTI_VM_SUPPORT):
+      miscellaneous_options += f'''
+    trace_all_machines: true'''
 
   if incremental_state is None:
     incremental_state = f'''
@@ -404,11 +410,11 @@ def build_predefined_config(command,
   return textwrap.dedent(config), None
 
 
-def build_default_config(command, android_sdk_version):
-  return build_predefined_config(command, android_sdk_version)
+def build_default_config(command, android_sdk_version, perfetto_version):
+  return build_predefined_config(command, android_sdk_version, perfetto_version)
 
 
-def build_lightweight_config(command, android_sdk_version):
+def build_lightweight_config(command, android_sdk_version, perfetto_version):
   predefined_ftrace_events = [
       "power/cpu_idle",
       "sched/sched_blocked_reason",
@@ -451,6 +457,7 @@ def build_lightweight_config(command, android_sdk_version):
   return build_predefined_config(
       command,
       android_sdk_version,
+      perfetto_version,
       predefined_ftrace_events,
       sys_stats_config,
       atrace_events,
@@ -458,7 +465,7 @@ def build_lightweight_config(command, android_sdk_version):
       surface_flinger="")
 
 
-def build_memory_config(command, android_sdk_version):
+def build_memory_config(command, android_sdk_version, perfetto_version):
   predefined_ftrace_events = [
       "dmabuf_heap/dma_heap_stat",
       "ftrace/print",
@@ -546,6 +553,7 @@ def build_memory_config(command, android_sdk_version):
   return build_predefined_config(
       command,
       android_sdk_version,
+      perfetto_version,
       predefined_ftrace_events,
       sys_stats_config,
       atrace_events,
@@ -554,7 +562,7 @@ def build_memory_config(command, android_sdk_version):
       extra_configs=extra_configs)
 
 
-def build_qnx_config(command, android_sdk_version):
+def build_qnx_config(command, android_sdk_version, perfetto_version):
   buffers = f'''
     buffers: {{
       size_kb: 260096
@@ -572,6 +580,7 @@ def build_qnx_config(command, android_sdk_version):
   # QNX config does not use Android specific data sources
   return build_predefined_config(
       command,
+      perfetto_version=perfetto_version,
       predefined_ftrace_events=[],
       sys_stats_events="",
       predefined_atrace_events="",
@@ -586,7 +595,7 @@ def build_qnx_config(command, android_sdk_version):
       extra_configs=extra_configs)
 
 
-def build_android_qnx_config(command, android_sdk_version):
+def build_android_qnx_config(command, android_sdk_version, perfetto_version):
   # Android-QNX config merges Android default with QNX config
   extra_configs = f'''
     data_sources {{
@@ -594,13 +603,13 @@ def build_android_qnx_config(command, android_sdk_version):
         name: "qnx.kernel"
         target_buffer: 2
       }}
-    }}
-
-    trace_all_machines: true
-    '''
+    }}'''
 
   return build_predefined_config(
-      command, android_sdk_version, extra_configs=extra_configs)
+      command,
+      android_sdk_version,
+      perfetto_version,
+      extra_configs=extra_configs)
 
 
 PREDEFINED_PERFETTO_CONFIGS = {
