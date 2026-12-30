@@ -27,7 +27,7 @@ import subprocess
 import sys
 import os
 import webbrowser
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from unittest import mock
 from src.open_ui_utils import TORQ_TEMP_TRACE_PROCESSOR, download_trace_processor, open_trace
 from tests.test_utils import generate_mock_completed_process, run_cli
@@ -300,17 +300,19 @@ class OpenUiUnitTest(unittest.TestCase):
   @mock.patch.dict(
       os.environ, {"ANDROID_BUILD_TOP": ANDROID_BUILD_TOP}, clear=True)
   @mock.patch('src.torq.get_device', autospec=True)
+  @mock.patch.object(os.path, "isfile", autospec=True)
   @mock.patch.object(os.path, "exists", autospec=True)
   @mock.patch.object(os.path, "getsize", autospec=True)
   @mock.patch.object(webbrowser, "open_new_tab", autospec=True)
   @mock.patch.object(subprocess, "Popen", autospec=True)
   def test_open_trace_use_trace_processor_path_with_shell_metacharacters(
       self, mock_popen, mock_open_new_tab, mock_getsize, mock_exists,
-      mock_get_device):
+      mock_isfile, mock_get_device):
     mock_get_device.return_value = (None, None)
     mock_open_new_tab.return_value = None
     mock_getsize.return_value = 0
     mock_exists.return_value = True
+    mock_isfile.return_value = True
     mock_popen.return_value.stdout = BytesIO(b'Trace loaded')
 
     with redirect_stdout(io.StringIO()):
@@ -425,6 +427,281 @@ class OpenUiUnitTest(unittest.TestCase):
     # torq asks to download it again instead.
     self.assertEqual(trace_processor_path, None)
     mock_input.assert_called_once()
+
+  @mock.patch.object(os.path, "isfile", autospec=True)
+  @mock.patch.object(os.path, "exists", autospec=True)
+  @mock.patch.object(builtins, "input")
+  @mock.patch("src.open.BatchTraceProcessor")
+  def test_execute_repl_quit(self, mock_btp, mock_input, mock_exists,
+                             mock_isfile):
+    mock_input.return_value = "quit"
+    mock_btp_instance = mock_btp.return_value.__enter__.return_value
+    mock_exists.return_value = True
+    mock_isfile.return_value = True
+
+    terminal_output = io.StringIO()
+    with redirect_stdout(terminal_output):
+      run_cli("torq open trace1.pftrace trace2.pftrace")
+
+    mock_btp.assert_called_with(
+        [os.path.abspath("trace1.pftrace"),
+         os.path.abspath("trace2.pftrace")])
+    self.assertIn("Loading 2 traces into torq...", terminal_output.getvalue())
+    self.assertIn("[torq REPL] - Type 'quit' to exit.",
+                  terminal_output.getvalue())
+    self.assertIn("Exiting", terminal_output.getvalue())
+    mock_btp_instance.query_and_flatten.assert_not_called()
+
+  @mock.patch.object(os.path, "isfile", autospec=True)
+  @mock.patch.object(os.path, "exists", autospec=True)
+  @mock.patch.object(builtins, "input")
+  @mock.patch("src.open.BatchTraceProcessor")
+  def test_execute_repl_exit(self, mock_btp, mock_input, mock_exists,
+                             mock_isfile):
+    mock_input.return_value = "exit"
+    mock_btp_instance = mock_btp.return_value.__enter__.return_value
+    mock_exists.return_value = True
+    mock_isfile.return_value = True
+
+    terminal_output = io.StringIO()
+    with redirect_stdout(terminal_output):
+      # Needs two distinct valid trace files to enter REPL
+      run_cli("torq open trace1.pftrace trace2.pftrace")
+
+    self.assertIn("Exiting", terminal_output.getvalue())
+    mock_btp_instance.query_and_flatten.assert_not_called()
+
+  @mock.patch.object(os.path, "isfile", autospec=True)
+  @mock.patch.object(os.path, "exists", autospec=True)
+  @mock.patch.object(builtins, "input")
+  @mock.patch("src.open.BatchTraceProcessor")
+  def test_execute_repl_query_and_quit(self, mock_btp, mock_input, mock_exists,
+                                       mock_isfile):
+    mock_input.side_effect = ["select * from slice;", "", "quit"]
+    mock_btp_instance = mock_btp.return_value.__enter__.return_value
+    mock_df = mock.Mock()
+    mock_df.to_string.return_value = "mock_dataframe_output"
+    mock_btp_instance.query_and_flatten.return_value = mock_df
+    mock_exists.return_value = True
+    mock_isfile.return_value = True
+
+    terminal_output = io.StringIO()
+    with redirect_stdout(terminal_output):
+      run_cli("torq open trace1.pftrace trace2.pftrace")
+
+    mock_btp_instance.query_and_flatten.assert_called_with(
+        "select * from slice;")
+    self.assertIn("mock_dataframe_output", terminal_output.getvalue())
+    self.assertIn("Exiting", terminal_output.getvalue())
+
+  @mock.patch.object(os.path, "isfile", autospec=True)
+  @mock.patch.object(os.path, "exists", autospec=True)
+  @mock.patch.object(builtins, "input")
+  @mock.patch("src.open.BatchTraceProcessor")
+  def test_execute_repl_multi_line_query(self, mock_btp, mock_input,
+                                         mock_exists, mock_isfile):
+    mock_input.side_effect = ["select *", "from slice;", "", "quit"]
+    mock_btp_instance = mock_btp.return_value.__enter__.return_value
+    mock_df = mock.Mock()
+    mock_df.to_string.return_value = "multi_line_output"
+    mock_btp_instance.query_and_flatten.return_value = mock_df
+    mock_exists.return_value = True
+    mock_isfile.return_value = True
+
+    terminal_output = io.StringIO()
+    with redirect_stdout(terminal_output):
+      run_cli("torq open trace1.pftrace trace2.pftrace")
+
+    mock_btp_instance.query_and_flatten.assert_called_with(
+        "select *\nfrom slice;")
+    self.assertIn("multi_line_output", terminal_output.getvalue())
+    self.assertIn("Exiting", terminal_output.getvalue())
+
+  @mock.patch.object(os.path, "isfile", autospec=True)
+  @mock.patch.object(os.path, "exists", autospec=True)
+  @mock.patch.object(builtins, "input")
+  @mock.patch("src.open.BatchTraceProcessor")
+  def test_execute_repl_discard_query_buffer_on_quit(self, mock_btp, mock_input,
+                                                     mock_exists, mock_isfile):
+    mock_input.side_effect = ["select *", "quit", "quit"]
+    mock_btp_instance = mock_btp.return_value.__enter__.return_value
+    mock_exists.return_value = True
+    mock_isfile.return_value = True
+
+    terminal_output = io.StringIO()
+    with redirect_stdout(terminal_output):
+      run_cli("torq open trace1.pftrace trace2.pftrace")
+
+    mock_btp_instance.query_and_flatten.assert_not_called()
+    self.assertIn("Discarding current query buffer. Type 'quit' again to exit.",
+                  terminal_output.getvalue())
+    self.assertIn("Exiting", terminal_output.getvalue())
+
+  @mock.patch.object(os.path, "isfile", autospec=True)
+  @mock.patch.object(os.path, "exists", autospec=True)
+  @mock.patch.object(builtins, "input")
+  @mock.patch("src.open.BatchTraceProcessor")
+  def test_execute_repl_empty_query_ignored(self, mock_btp, mock_input,
+                                            mock_exists, mock_isfile):
+    mock_input.side_effect = ["", "   ", "quit"]
+    mock_btp_instance = mock_btp.return_value.__enter__.return_value
+    mock_exists.return_value = True
+    mock_isfile.return_value = True
+
+    terminal_output = io.StringIO()
+    with redirect_stdout(terminal_output):
+      run_cli("torq open trace1.pftrace trace2.pftrace")
+
+    mock_btp_instance.query_and_flatten.assert_not_called()
+    self.assertIn("Exiting", terminal_output.getvalue())
+
+  @mock.patch.object(os.path, "isfile", autospec=True)
+  @mock.patch.object(os.path, "exists", autospec=True)
+  @mock.patch.object(builtins, "input")
+  @mock.patch("src.open.BatchTraceProcessor")
+  def test_execute_repl_sql_error_handled(self, mock_btp, mock_input,
+                                          mock_exists, mock_isfile):
+    mock_input.side_effect = ["bad query;", "", "quit"]
+    mock_btp_instance = mock_btp.return_value.__enter__.return_value
+    mock_btp_instance.query_and_flatten.side_effect = Exception("Syntax error")
+    mock_exists.return_value = True
+    mock_isfile.return_value = True
+
+    terminal_output = io.StringIO()
+    with redirect_stdout(terminal_output):
+      run_cli("torq open trace1.pftrace trace2.pftrace")
+
+    self.assertIn("Error executing query: Syntax error",
+                  terminal_output.getvalue())
+    self.assertIn("Exiting", terminal_output.getvalue())
+
+  @mock.patch.object(os.path, "isfile", autospec=True)
+  @mock.patch.object(os.path, "exists", autospec=True)
+  @mock.patch.object(builtins, "input")
+  @mock.patch("src.open.BatchTraceProcessor")
+  def test_execute_repl_keyboard_interrupt_handled(self, mock_btp, mock_input,
+                                                   mock_exists, mock_isfile):
+    mock_input.side_effect = [KeyboardInterrupt(), "quit"]
+    mock_exists.return_value = True
+    mock_isfile.return_value = True
+
+    terminal_output = io.StringIO()
+    with redirect_stdout(terminal_output):
+      run_cli("torq open trace1.pftrace trace2.pftrace")
+
+    self.assertIn("Exiting", terminal_output.getvalue())
+
+  @mock.patch.object(os.path, "isfile", autospec=True)
+  @mock.patch.object(os.path, "exists", autospec=True)
+  @mock.patch.object(builtins, "input")
+  @mock.patch("src.open.BatchTraceProcessor")
+  def test_execute_repl_eof_error_handled(self, mock_btp, mock_input,
+                                          mock_exists, mock_isfile):
+    mock_input.side_effect = EOFError()
+    mock_exists.return_value = True
+    mock_isfile.return_value = True
+
+    terminal_output = io.StringIO()
+    with redirect_stdout(terminal_output):
+      run_cli("torq open trace1.pftrace trace2.pftrace")
+
+    self.assertIn("Exiting", terminal_output.getvalue())
+
+  @mock.patch.object(os.path, "isfile", autospec=True)
+  @mock.patch.object(os.path, "exists", autospec=True)
+  @mock.patch("src.open.BatchTraceProcessor")
+  def test_execute_repl_initialization_failure(self, mock_btp, mock_exists,
+                                               mock_isfile):
+    mock_btp.side_effect = Exception("Failed to load trace")
+    mock_exists.return_value = True
+    mock_isfile.return_value = True
+
+    terminal_output = io.StringIO()
+    with redirect_stdout(terminal_output):
+      run_cli("torq open trace1.pftrace trace2.pftrace")
+
+    self.assertIn("Failed to initialize the torq REPL: Failed to load trace",
+                  terminal_output.getvalue())
+    self.assertIn("Exiting", terminal_output.getvalue())
+
+  @mock.patch("src.open.open_trace", autospec=True, return_value=None)
+  def test_open_single_json_gecko_trace_opens_ui(self, mock_open_trace):
+    with tempfile.TemporaryDirectory() as tmpdir:
+      json_trace = os.path.join(tmpdir, "trace.json")
+      with open(json_trace, "w"):
+        pass
+
+      run_cli(f"torq open {json_trace}")
+
+    mock_open_trace.assert_called_once_with(json_trace, WEB_UI_ADDRESS, False)
+
+  @mock.patch.dict(os.environ, {"HOME": "/tmp/testuser"})
+  @mock.patch.object(os.path, "isfile", autospec=True, return_value=True)
+  @mock.patch.object(os.path, "exists", autospec=True, return_value=True)
+  @mock.patch.object(builtins, "input", return_value="quit")
+  @mock.patch("src.open.BatchTraceProcessor")
+  def test_open_expands_tilde_paths(self, mock_btp, mock_input, mock_exists,
+                                    mock_isfile):
+    with redirect_stdout(io.StringIO()):
+      run_cli("torq open ~/trace1.pftrace ~/trace2.pftrace")
+
+    mock_btp.assert_called_once_with(
+        ["/tmp/testuser/trace1.pftrace", "/tmp/testuser/trace2.pftrace"])
+
+  @mock.patch.object(builtins, "input", return_value="quit")
+  @mock.patch("src.open.BatchTraceProcessor")
+  def test_open_directory_collects_only_perfetto_traces(self, mock_btp,
+                                                        mock_input):
+    with tempfile.TemporaryDirectory() as tmpdir:
+      t1 = os.path.join(tmpdir, "a.pftrace")
+      t2 = os.path.join(tmpdir, "b.perfetto-trace")
+      t3 = os.path.join(tmpdir, "c.perfetto-trace.0")
+      ignored_png = os.path.join(tmpdir, "image.png")
+      ignored_json = os.path.join(tmpdir, "other.json")
+      ignored_subdir = os.path.join(tmpdir, "subdir.pftrace")
+      for f in (t1, t2, t3, ignored_png, ignored_json):
+        with open(f, "w"):
+          pass
+      os.mkdir(ignored_subdir)
+
+      with redirect_stdout(io.StringIO()):
+        run_cli(f"torq open {tmpdir}")
+
+    mock_btp.assert_called_once_with(sorted([t1, t2, t3]))
+
+  def test_open_empty_directory_error(self):
+    with tempfile.TemporaryDirectory() as tmpdir:
+      err_output = io.StringIO()
+      with redirect_stderr(err_output):
+        run_cli(f"torq open {tmpdir}")
+
+    self.assertIn("no valid trace files were found in the provided paths.",
+                  err_output.getvalue())
+
+  def test_open_unsupported_file_format_error(self):
+    with tempfile.TemporaryDirectory() as tmpdir:
+      png_file = os.path.join(tmpdir, "image.png")
+      with open(png_file, "w"):
+        pass
+
+      err_output = io.StringIO()
+      with redirect_stderr(err_output):
+        run_cli(f"torq open {png_file}")
+
+    self.assertIn("'image.png' is not a supported trace file format.",
+                  err_output.getvalue())
+
+  @mock.patch("src.open.open_trace", autospec=True, return_value=None)
+  def test_open_duplicate_paths_deduplicated_to_single_ui_open(
+      self, mock_open_trace):
+    with tempfile.TemporaryDirectory() as tmpdir:
+      trace = os.path.join(tmpdir, "trace.pftrace")
+      with open(trace, "w"):
+        pass
+
+      run_cli(f"torq open {trace} {tmpdir}/./trace.pftrace")
+
+    mock_open_trace.assert_called_once_with(trace, WEB_UI_ADDRESS, False)
 
 
 if __name__ == '__main__':
