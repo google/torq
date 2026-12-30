@@ -15,10 +15,25 @@
 load("@rules_python//python:py_binary.bzl", "py_binary")
 load("@rules_python//python:py_library.bzl", "py_library")
 load("@rules_python//python:py_test.bzl", "py_test")
+load("@pypi//:requirements.bzl", "requirement")
+load("@python_versions//3.11:defs.bzl", compile_pip_requirements_3_11 = "compile_pip_requirements")
+
+# This stanza calls a rule that generates targets for managing pip dependencies
+# with pip-compile.
+compile_pip_requirements_3_11(
+    name = "requirements_3_11",
+    extra_args = ["--allow-unsafe"],
+    requirements_in = "requirements.in",
+    requirements_txt = "requirements_lock_3_11.txt",
+)
 
 py_library(
     name = "torq_lib",
     srcs = glob(["src/**/*.py"]),
+    deps = [
+        requirement("pandas"),
+        requirement("perfetto"),
+    ],
 )
 
 py_binary(
@@ -26,6 +41,12 @@ py_binary(
     srcs = ["main.py"],
     main = "main.py",
     deps = [":torq_lib"],
+)
+
+py_binary(
+    name = "torq-serial",
+    srcs = ["serial/serial.py"],
+    main = "serial/serial.py",
 )
 
 py_library(
@@ -36,6 +57,7 @@ py_library(
 py_test(
     name = "torq_unit_test",
     srcs = ["tests/torq_unit_test.py"],
+    tags = ["unit"],
     deps = [
         ":torq_lib",
         ":torq_test_lib",
@@ -45,6 +67,7 @@ py_test(
 py_test(
     name = "device_unit_test",
     srcs = ["tests/device_unit_test.py"],
+    tags = ["unit"],
     deps = [
         ":torq_lib",
         ":torq_test_lib",
@@ -54,6 +77,7 @@ py_test(
 py_test(
     name = "config_builder_unit_test",
     srcs = ["tests/config_builder_unit_test.py"],
+    tags = ["unit"],
     deps = [
         ":torq_lib",
         ":torq_test_lib",
@@ -63,6 +87,7 @@ py_test(
 py_test(
     name = "profiler_command_executor_unit_test",
     srcs = ["tests/profiler_command_executor_unit_test.py"],
+    tags = ["unit"],
     deps = [
         ":torq_lib",
         ":torq_test_lib",
@@ -72,6 +97,7 @@ py_test(
 py_test(
     name = "config_command_executor_unit_test",
     srcs = ["tests/config_command_executor_unit_test.py"],
+    tags = ["unit"],
     deps = [
         ":torq_lib",
         ":torq_test_lib",
@@ -81,6 +107,7 @@ py_test(
 py_test(
     name = "validate_simpleperf_unit_test",
     srcs = ["tests/validate_simpleperf_unit_test.py"],
+    tags = ["unit"],
     deps = [
         ":torq_lib",
         ":torq_test_lib",
@@ -90,6 +117,7 @@ py_test(
 py_test(
     name = "utils_unit_test",
     srcs = ["tests/utils_unit_test.py"],
+    tags = ["unit"],
     deps = [
         ":torq_lib",
         ":torq_test_lib",
@@ -99,6 +127,7 @@ py_test(
 py_test(
     name = "open_ui_unit_test",
     srcs = ["tests/open_ui_unit_test.py"],
+    tags = ["unit"],
     deps = [
         ":torq_lib",
         ":torq_test_lib",
@@ -108,6 +137,7 @@ py_test(
 py_test(
     name = "vm_unit_test",
     srcs = ["tests/vm_unit_test.py"],
+    tags = ["unit"],
     deps = [
         ":torq_lib",
         ":torq_test_lib",
@@ -117,8 +147,23 @@ py_test(
 py_test(
     name = "trigger_unit_test",
     srcs = ["tests/trigger_unit_test.py"],
+    tags = ["unit"],
     deps = [
         ":torq_lib",
         ":torq_test_lib",
     ],
+)
+
+py_test(
+    name = "test_android_integration",
+    srcs = ["tests/test_android_integration.py"],
+    data = [":torq"],
+    deps = [
+        ":torq_lib",
+        ":torq_test_lib",
+    ],
+    # external tag forces test run execution without relying on cached results
+    tags = ["integration", "external"],
+    # local flag allows test run on local environment without bazel sandboxing
+    local = True,
 )

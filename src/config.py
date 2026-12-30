@@ -15,19 +15,27 @@
 #
 
 import argparse
-import os
+import re
+from pathlib import Path
 
-from .base import ANDROID_SDK_VERSION_T, Command, PERFETTO_VERSION_WITH_MULTI_VM_SUPPORT, ValidationError
+from .base import (ANDROID_SDK_VERSION_T, Command,
+                   PERFETTO_VERSION_WITH_MULTI_VM_SUPPORT, ValidationError)
 from .config_builder import create_common_config_parser, PREDEFINED_PERFETTO_CONFIGS
+from .device import OsCodes
+from .handle_input import HandleInput
 from .profiler import verify_trigger_args
-from .utils import run_subprocess
+from .utils import run_subprocess, TEXTPROTO_FILE_EXTENSIONS
+
+# The config pull file path is used in a shell command, so reject shell
+# metacharacters.
+_FILE_PATH_RE = re.compile(r"^[A-Za-z0-9_./~+-]+$")
 
 
 def add_config_parser(subparsers):
   common_config_args = argparse.ArgumentParser(add_help=False)
   common_config_args.add_argument(
       'config_name',
-      choices=['lightweight', 'default', 'memory'],
+      choices=['lightweight', 'default', 'memory', 'qnx', 'android-qnx'],
       help='Name of the predefined config to copy')
 
   common_profiler_args = create_common_config_parser()
@@ -61,6 +69,7 @@ def add_config_parser(subparsers):
   config_pull_parser.add_argument(
       'file_path',
       nargs='?',
+      type=Path,
       help=('File path to copy the predefined'
             ' config to'))
 
@@ -76,15 +85,27 @@ def verify_config_args(args):
 
   if args.config_subcommand == "pull":
     if args.file_path is None:
-      args.file_path = "./" + args.config_name + ".pbtxt"
-    elif not os.path.isfile(args.file_path):
+      args.file_path = Path("./" + args.config_name + ".txtpb")
+    else:
+      args.file_path = args.file_path.expanduser()
+    if not _FILE_PATH_RE.fullmatch(str(args.file_path)):
       return None, ValidationError(
-          ("Command is invalid because %s is not a valid filepath." %
+          ("File path '%s' contains characters that are not allowed." %
            args.file_path),
-          ("A default filepath can be used if you do not specify a file-path:\n"
-           "\t torq pull default to copy to ./default.pbtxt\n"
-           "\t torq pull lightweight to copy to ./lightweight.pbtxt\n"
-           "\t torq pull memory to copy to ./memory.pbtxt"))
+          ("Use only letters, digits, '_', '.', '/', '~', '+' and '-' in the"
+           " file path."))
+    if not args.file_path.suffix:
+      args.file_path = args.file_path.with_suffix(".txtpb")
+    elif args.file_path.suffix not in TEXTPROTO_FILE_EXTENSIONS:
+      return None, ValidationError(
+          ("File '%s' has invalid file extension: '%s'." %
+           (args.file_path.name, args.file_path.suffix)),
+          ("Provide a filename with one of the supported file extensions: [%s]."
+           % ", ".join(TEXTPROTO_FILE_EXTENSIONS)))
+    if args.file_path.is_dir():
+      return None, ValidationError(
+          ("File path '%s' is a directory." % args.file_path),
+          "Provide a path to a file.")
 
   if args.config_subcommand != "list":
     args.runs = 1
@@ -127,10 +148,10 @@ def create_config_command(args):
 def execute_show_or_pull_command(command, device):
   android_sdk_version = ANDROID_SDK_VERSION_T
   perfetto_version = PERFETTO_VERSION_WITH_MULTI_VM_SUPPORT
-  error = device.check_device_connection()
-  if error is None:
-    device.root_device()
-    android_sdk_version = device.get_android_sdk_version()
+  if device is not None:
+    if device.os() == OsCodes.OS_ANDROID:
+      device.root_device()
+      android_sdk_version = device.get_android_sdk_version()
     perfetto_version = device.get_perfetto_version()
 
   config, error = PREDEFINED_PERFETTO_CONFIGS[command.config_name](
@@ -140,7 +161,16 @@ def execute_show_or_pull_command(command, device):
     return error
 
   if command.get_type() == "config pull":
+    if command.file_path.exists() and not HandleInput(
+        ("The file '%s' exists. Would you like to overwrite it? [Y/n] " %
+         command.file_path), "", {
+             "y": lambda: True,
+             "n": lambda: False
+         }, "y").handle_input():
+      print("Operation cancelled.")
+      return None
     run_subprocess(("cat > %s %s" % (command.file_path, config)), shell=True)
+    print("The config has been saved to '%s'." % command.file_path)
   else:
     print("\n".join(config.strip().split("\n")[2:-2]))
   return None

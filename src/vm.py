@@ -15,17 +15,12 @@
 #
 
 from .base import Command, ValidationError
-from .device import AdbDevice
+from .device import get_device
 from .utils import are_mutually_exclusive, extract_port, UniqueStore
 
 DEFAULT_COMMS_PORT = "30001"
 DEFAULT_IP_ADDR = "0.0.0.0:" + DEFAULT_COMMS_PORT
 DEFAULT_VSOCK_ADDR = "vsock://-1:" + DEFAULT_COMMS_PORT
-TRACED_ENABLE_PROP = "persist.traced.enable"
-TRACED_MACHINE_NAME_PROP = "traced.machine_name"
-TRACED_RELAY_PRODUCER_PORT_PROP = "traced.relay_producer_port"
-TRACED_RELAY_PORT_PROP = "traced_relay.relay_port"
-TRACED_HYPERVISOR_PROP = "ro.traced.hypervisor"
 
 
 def add_vm_parser(subparsers):
@@ -78,11 +73,12 @@ def add_vm_parser(subparsers):
       '--primary',
       action=UniqueStore,
       help='Primary machine. Accepts the following formats: '
-      '<android-serial> or '
-      '<perfetto-machine-name>=<android-serial>. '
-      'Where <perfetto-machine-name> is an arbitrary name used to '
-      'specify a particular machine in Perfetto config\'s machine name'
-      ' filter.')
+      '<device-serial-or-uri> or '
+      '<perfetto-machine-name>=<device-serial-or-uri>. '
+      'Where <device-serial-or-uri> is an Android serial or an SSH URI '
+      '(e.g. ssh://user@host), and <perfetto-machine-name> is an arbitrary '
+      'name used to specify a particular machine in Perfetto config\'s '
+      'machine name filter.')
 
   configure_parser.add_argument(
       '--primary-cid',
@@ -116,14 +112,18 @@ def name_format_error(value):
   return ValidationError(
       ("Invalid format used in either --primary or --secondary argument: "
        f"'{value}'"), (f"The correct format is one of:\n\t"
-                       "  - <device-serial>\n\t"
-                       "  - <perfetto-machine-name>=<device-serial>\n\n"
+                       "  - <device-serial-or-uri>\n\t"
+                       "  - <perfetto-machine-name>=<device-serial-or-uri>\n\n"
                        f"\tDid you meant to use '{alt_value}'?\n"))
 
 
 def is_name_format_valid(value):
-  splits = len(value.split('='))
-  return splits == 1 or splits == 2
+  splits = value.split('=')
+  if len(splits) == 1:
+    return splits[0] != ""
+  if len(splits) == 2:
+    return splits[0] != "" and splits[1] != ""
+  return False
 
 
 def verify_vm_args(args):
@@ -194,8 +194,8 @@ def configure_execute(args):
 
   if args.primary:
     machine_name, serial = get_name_and_serial(args.primary)
-    primary_device = AdbDevice(serial)
-    if (error := primary_device.check_device_connection()) is not None:
+    primary_device, error = get_device(serial, True)
+    if error is not None:
       return error
     primary_device.root_device()
     relay_prod_port = DEFAULT_VSOCK_ADDR if "vsock" in net_addr else DEFAULT_IP_ADDR
@@ -208,53 +208,38 @@ def configure_execute(args):
 
   for secondary in args.secondary:
     machine_name, serial = get_name_and_serial(secondary)
-    secondary_device = AdbDevice(serial)
-    if (error := secondary_device.check_device_connection()) is not None:
+    secondary_device, error = get_device(serial, True)
+    if error is not None:
       return error
     secondary_device.root_device()
-    if machine_name is not None:
-      secondary_device.set_prop(TRACED_MACHINE_NAME_PROP, machine_name)
     command = VmCommand('traced-relay', 'enable', net_addr, None)
-    if (error := traced_relay_execute(command, secondary_device)):
+    if (error := traced_relay_execute(command, secondary_device, machine_name)):
       return error
   return None
 
 
-def traced_relay_execute(command, device):
+def traced_relay_execute(command, device, machine_name=None):
   if command.subcommand == 'enable':
-    if len(device.get_prop(TRACED_HYPERVISOR_PROP)) == 0:
-      # Traced_relay can only be used in virtualized environments,
-      # therefore set the |TRACED_HYPERVISOR_PROP| to true if
-      # enabling traced_relay.
-      print(f"Setting sysprop \"{TRACED_HYPERVISOR_PROP}\" to \"true\"")
-      device.set_prop(TRACED_HYPERVISOR_PROP, "true")
-    device.set_prop(TRACED_RELAY_PORT_PROP, command.relay_port)
-    device.set_prop(TRACED_ENABLE_PROP, "2")
-  else:  # disable
-    device.set_prop(TRACED_ENABLE_PROP, "1")
-  return None
+    return device.set_traced_relay(command.relay_port, machine_name)
+  return device.set_traced_relay(None)
 
 
 def relay_producer_execute(command, device, machine_name=None):
-  device.set_prop(TRACED_ENABLE_PROP, "0")
-
   if command.subcommand == 'enable':
-    if machine_name is not None:
-      device.set_prop(TRACED_MACHINE_NAME_PROP, machine_name)
-    device.set_prop(TRACED_RELAY_PRODUCER_PORT_PROP, command.relay_prod_port)
-  else:  #disable
-    device.clear_prop(TRACED_RELAY_PRODUCER_PORT_PROP)
-
-  device.set_prop(TRACED_ENABLE_PROP, "1")
-  return None
+    return device.set_traced_producer_relay_port(command.relay_prod_port,
+                                                 machine_name)
+  return device.set_traced_producer_relay_port(None)
 
 
 def execute_vm_command(args, device):
   command = create_vm_command(args)
   if command.type != 'configure':
-    error = device.check_device_connection()
-    if error is not None:
-      return error
+    if device is None:
+      # Done to extract the error message
+      serial = args.serial[0] if args.serial else None
+      device, error = get_device(serial, True)
+      if error is not None:
+        return error
     device.root_device()
   match command.type:
     case 'configure':
