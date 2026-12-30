@@ -15,18 +15,38 @@
 #
 
 import os
-import readline
+try:
+  import readline  # noqa: F401 - enables line editing and history in input()
+except ImportError:
+  pass
 from perfetto.batch_trace_processor.api import BatchTraceProcessor
 from .base import ValidationError
 from .open_ui_utils import open_trace, WEB_UI_ADDRESS
+
+PERFETTO_TRACE_EXTENSIONS = ('.pftrace', '.perfetto-trace')
+SINGLE_UI_EXTRA_EXTENSIONS = ('.json',)
+
+
+def _is_perfetto_trace_file(path):
+  name = os.path.basename(path)
+  if name.endswith(PERFETTO_TRACE_EXTENSIONS):
+    return True
+  # Match clone-snapshot traces such as trace.perfetto-trace.0
+  base, ext = os.path.splitext(name)
+  return ext[1:].isdigit() and base.endswith(PERFETTO_TRACE_EXTENSIONS)
+
+
+def _is_supported_single_trace_file(path):
+  return (_is_perfetto_trace_file(path) or
+          path.endswith(SINGLE_UI_EXTRA_EXTENSIONS))
 
 
 def add_open_parser(subparsers):
   open_parser = subparsers.add_parser(
       'open',
-      help=('The open subcommand is used '
-            'to open trace files in the '
-            'perfetto ui.'))
+      help=('The open subcommand is used to open trace files in the '
+            'Perfetto UI, or launch an interactive SQL REPL for '
+            'multiple traces.'))
   open_parser.add_argument(
       'file_path', nargs='+', help='Path to trace file or directory.')
   open_parser.add_argument(
@@ -38,18 +58,19 @@ def add_open_parser(subparsers):
 
 
 def verify_open_args(args):
-  valid_extensions = ('.pftrace', '.perfetto-trace')
   valid_files = []
   # When running with bazel run, the current working directory is changed to
   # the bazel sandbox. To correctly resolve relative paths, we need to use
   # the BUILD_WORKING_DIRECTORY environment variable.
   working_dir = os.environ.get("BUILD_WORKING_DIRECTORY", os.getcwd())
+  is_single_arg = len(args.file_path) == 1
 
   for path in args.file_path:
-    full_path = path
-    if not os.path.isabs(path):
-      full_path = os.path.join(working_dir, path)
-    full_path = os.path.expanduser(full_path)
+    expanded_path = os.path.expanduser(path)
+    if os.path.isabs(expanded_path):
+      full_path = os.path.normpath(expanded_path)
+    else:
+      full_path = os.path.normpath(os.path.join(working_dir, expanded_path))
 
     if not os.path.exists(full_path):
       return None, ValidationError(
@@ -57,7 +78,10 @@ def verify_open_args(args):
           "Make sure the path exists.")
 
     if os.path.isfile(full_path):
-      if not full_path.endswith(valid_extensions):
+      is_valid = (
+          _is_supported_single_trace_file(full_path)
+          if is_single_arg else _is_perfetto_trace_file(full_path))
+      if not is_valid:
         return None, ValidationError(
             f"Command is invalid because '{os.path.basename(path)}' is not a supported trace file format.",
             "Provide a path to a supported trace file format (e.g. .pftrace, .perfetto-trace)."
@@ -65,8 +89,9 @@ def verify_open_args(args):
       valid_files.append(full_path)
     elif os.path.isdir(full_path):
       for file in os.listdir(full_path):
-        if file.endswith(valid_extensions):
-          valid_files.append(os.path.join(full_path, file))
+        entry_path = os.path.join(full_path, file)
+        if os.path.isfile(entry_path) and _is_perfetto_trace_file(entry_path):
+          valid_files.append(os.path.normpath(entry_path))
 
   if not valid_files:
     return None, ValidationError(

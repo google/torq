@@ -15,6 +15,7 @@
 #
 
 import argparse
+import secrets
 import textwrap
 from .base import ANDROID_SDK_VERSION_T, ValidationError
 
@@ -615,13 +616,21 @@ def build_custom_config(command):
   file_content = ""
   duration_prefix = "duration_ms:"
   appended_duration = ""
-  if command.dur_ms is not None:
+  cli_dur_ms_set = command.dur_ms is not None
+  if cli_dur_ms_set:
     appended_duration = duration_prefix + " " + str(command.dur_ms)
   try:
     with open(command.perfetto_config, "r") as file:
       for line in file:
         stripped_line = line.strip()
         if stripped_line.startswith(duration_prefix):
+          if cli_dur_ms_set:
+            return None, ValidationError(
+                ("Command is invalid because --dur-ms cannot be passed when"
+                 " custom perfetto-config %s already specifies a duration_ms"
+                 " field." % command.perfetto_config),
+                ("Remove --dur-ms from the command or remove the duration_ms"
+                 " field from %s." % command.perfetto_config))
           duration = stripped_line[len(duration_prefix):].strip()
           appended_duration = ""
           command.dur_ms = int(duration)
@@ -637,5 +646,10 @@ def build_custom_config(command):
     return None, ValidationError(
         ("Failed to parse custom perfetto-config on"
          " local file path: %s. %s" % (command.perfetto_config, str(e))), None)
-  config_string = f"<<EOF\n\n{file_content}\n{appended_duration}\n\nEOF"
+  # The config reaches perfetto through a shell here-document. Quote the
+  # delimiter so that nothing in the file is expanded by the shell, and make
+  # it unguessable so that no line in the file can end the here-document.
+  delimiter = "TORQ_CONFIG_" + secrets.token_hex(16)
+  config_string = (f"<<'{delimiter}'\n\n{file_content}\n{appended_duration}"
+                   f"\n\n{delimiter}")
   return config_string, None

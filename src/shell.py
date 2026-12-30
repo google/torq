@@ -16,15 +16,25 @@
 
 import enum
 import os
+import re
 import subprocess
 import sys
+import tempfile
 from abc import ABC, abstractmethod
 from urllib.parse import urlsplit
 from .base import ValidationError
 from .handle_input import HandleInput
+from .uri import URIScheme
 from .utils import poll_is_task_completed, POLLING_INTERVAL_SECS, run_subprocess, ShellExitCodes
 
 WAIT_FOR_DEVICE_TIME_OUT_SECS = 5
+
+# Serial identifiers are device-supplied (USB iSerialNumber / adbd banner /
+# ro.serialno) and later interpolated into shell command lines. Enforce a
+# conservative charset at the trust boundary. Real-world serials seen from adb
+# are alphanumeric with occasional '.', '_', '-', ':' (network devices report
+# "host:port", emulators report "emulator-5554").
+_ADB_SERIAL_RE = re.compile(r"^[A-Za-z0-9._:-]+$")
 
 
 @enum.unique
@@ -44,16 +54,40 @@ class OsCodes(enum.IntEnum):
 
 def get_shell(serial):
   parsed_serial = urlsplit(serial)
-  if parsed_serial.scheme != "":
-    if parsed_serial.scheme == "ssh":
-      return SshShell(parsed_serial), None
+  scheme = parsed_serial.scheme
+  if scheme == URIScheme.SSH:
+    return SshShell(parsed_serial), None
+  elif scheme == URIScheme.TTY:
+    return TtyShell(parsed_serial), None
+  elif URIScheme.is_valid_scheme(scheme):
     return None, ValidationError(
-        f"The URI scheme '{parsed_serial.scheme}' is not supported.",
-        "The only supported URI scheme is 'ssh'.")
-  error = AdbShell.verify_serial(serial)
-  if error:
-    return None, error
+        f"The URI scheme '{scheme}' is not supported.",
+        "The only supported URI schemes are 'ssh' and 'tty'.")
+  else:
+    error = AdbShell.verify_serial(serial)
+    if error:
+      return None, error
+
   return AdbShell(serial), None
+
+
+class Process(ABC):
+  """
+  Abstract class representing a process
+  """
+
+  @abstractmethod
+  def is_running(self):
+    raise NotImplementedError
+
+
+class ShellProcess(Process):
+
+  def __init__(self, process):
+    self.process = process
+
+  def is_running(self):
+    return self.process.poll() is None
 
 
 class Shell(ABC):
@@ -127,7 +161,12 @@ class AdbShell(Shell):
         continue
       words_in_line = line.split('\t')
       if words_in_line[1] == "device":
-        devices.append(words_in_line[0])
+        serial = words_in_line[0]
+        if not _ADB_SERIAL_RE.match(serial):
+          raise ValueError(
+              "adb reported a device serial containing unexpected characters; "
+              "refusing to use it: %r" % serial)
+        devices.append(serial)
     return devices
 
   @staticmethod
@@ -199,8 +238,9 @@ class AdbShell(Shell):
     is_list = isinstance(args, list)
     prefix = ["adb", "-s", self.serial]
     cmd = prefix + args if is_list else f"{' '.join(prefix)} {args}"
-    return subprocess.Popen(
-        cmd, shell=(not is_list), stdout=stdout, stderr=stderr)
+    return ShellProcess(
+        subprocess.Popen(
+            cmd, shell=(not is_list), stdout=stdout, stderr=stderr))
 
   def run(self,
           args,
@@ -223,9 +263,9 @@ class AdbShell(Shell):
                           cwd, timeout, encoding, errors, text, env,
                           universal_newlines)
 
-  def wait_for_device(self):
+  def wait_for_device(self, timeout=WAIT_FOR_DEVICE_TIME_OUT_SECS):
     return poll_is_task_completed(
-        WAIT_FOR_DEVICE_TIME_OUT_SECS, POLLING_INTERVAL_SECS,
+        timeout, POLLING_INTERVAL_SECS,
         lambda: self.serial in AdbShell.get_adb_devices())
 
 
@@ -268,7 +308,7 @@ class SshShell(Shell):
       ssh_cmd.extend(args)
     else:
       ssh_cmd.append(args)
-    return subprocess.Popen(ssh_cmd, stdout=stdout, stderr=stderr)
+    return ShellProcess(subprocess.Popen(ssh_cmd, stdout=stdout, stderr=stderr))
 
   def run(self,
           args,
@@ -301,3 +341,134 @@ class SshShell(Shell):
         capture_output=True,
         ignore_returncodes=[ShellExitCodes.EX_FAILURE])
     return not output.returncode
+
+
+class TtyShell(Shell):
+
+  def __init__(self, uri):
+    self.uri = uri
+    # For tty:///dev/ttyUSB0, netloc is empty and path is /dev/ttyUSB0
+    # For tty://dev/ttyUSB0, netloc is dev and path is /ttyUSB0
+    self.tty_device = self.uri.netloc + self.uri.path
+    self.base_cmd = ["torq-serial", "-d", self.tty_device, "-c"]
+    self.os = None
+
+  def id(self):
+    return self.tty_device
+
+  def get_os(self):
+    if self.os is not None:
+      return self.os
+
+    result = self.run(["uname"],
+                      capture_output=True,
+                      ignore_returncodes=[
+                          ShellExitCodes.EX_FAILURE, ShellExitCodes.EX_NOTFOUND
+                      ])
+    if result.returncode != 0:
+      raise Exception(
+          f"TtyShell: failed to get the OS (exitcode: {result.returncode}):"
+          f"{result.stderr.decode('utf-8')}")
+
+    os_name = result.stdout.decode("utf-8").strip().split(
+        "\n")[0].strip().lower()
+    if os_name == "qnx":
+      self.os = OsCodes.OS_QNX
+    else:
+      self.os = OsCodes.OS_UNKNOWN
+
+    return self.os
+
+  def popen(self, args, stdout=None, stderr=None):
+    assert isinstance(args, str), "args must be a string"
+    # Given TTY is a one channel communication protocol, popen commands need
+    # to be pushed to the background so they don't block the rest of the
+    # communication with the TTY device.
+    # We need to insert the '&' before the first newline/carriage return
+    # to correctly background multi-line commands.
+    newline_idx = next((i for i, char in enumerate(args) if char in '\n\r'), -1)
+    if newline_idx != -1:
+      args = args[:newline_idx] + " &" + args[newline_idx:]
+    else:
+      args += " &"
+    # We run the command and then fetch the PID ($!)
+    self.run([args], stdout=stdout, stderr=stderr)
+
+    output = self.run(["echo $!"],
+                      capture_output=True,
+                      ignore_returncodes=[
+                          ShellExitCodes.EX_FAILURE, ShellExitCodes.EX_NOTFOUND
+                      ]).stdout.decode("utf-8").strip()
+    pid = None
+    for line in reversed(output.splitlines()):
+      line = line.strip()
+      if line.isdigit():
+        pid = line
+        break
+
+    if pid is None:
+      raise Exception(
+          f"TtyShell: failed to capture remote PID for Popen process")
+
+    return self.TtyProcess(self, pid)
+
+  def run(self,
+          args,
+          ignore_returncodes=[],
+          stdin=None,
+          input=None,
+          stdout=None,
+          stderr=None,
+          capture_output=False,
+          shell=False,
+          cwd=None,
+          timeout=None,
+          encoding=None,
+          errors=None,
+          text=None,
+          env=None,
+          universal_newlines=None):
+    return run_subprocess(self.base_cmd + args, ignore_returncodes, stdin,
+                          input, stdout, stderr, capture_output, shell, cwd,
+                          timeout, encoding, errors, text, env,
+                          universal_newlines)
+
+  def wait_for_device(self):
+    raise NotImplementedError
+
+  def pull_file(self, filepath, host_file):
+    with tempfile.NamedTemporaryFile() as uuencoded_file:
+      # Since base64 binary isn't supported in QNX SDP 7.1, we will use
+      # uuencode instead for binary file transmission
+      self.run([f"uuencode {filepath} /dev/stdout"], stdout=uuencoded_file)
+      # Decode on the host machine
+      output = run_subprocess(
+          ["uudecode", "-o", host_file, uuencoded_file.name],
+          capture_output=True)
+
+      return output.returncode == 0
+
+  class TtyProcess(Process):
+
+    def __init__(self, shell, pid):
+      self.shell = shell
+      self.pid = pid
+
+    def is_running(self):
+      if self.shell.get_os() == OsCodes.OS_QNX:
+        results = self.shell.run([f"pidin -p {self.pid} -f a"],
+                                 capture_output=True,
+                                 ignore_returncodes=[
+                                     ShellExitCodes.EX_FAILURE
+                                 ]).stdout.decode("utf-8").strip().split("\n")
+        # We have to account for the header in the output
+        return len(results) > 1
+
+      # Rest of POSIX OSes
+      result = self.shell.run(["ps", "--no-headers", "-p", self.pid],
+                              capture_output=True,
+                              ignore_returncodes=[
+                                  ShellExitCodes.EX_FAILURE,
+                                  ShellExitCodes.EX_NOTFOUND
+                              ])
+      return result.returncode == 0

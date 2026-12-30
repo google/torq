@@ -34,11 +34,13 @@ The `profiler` subcommand is used to trace and profile Android devices. It is th
 | `--included-ftrace-events`| Includes specified ftrace event in the Perfetto config events. Can be defined multiple times. | Any supported ftrace event | |
 | `--from-user` | The user ID from which to start the user switch. (Requires `-e user-switch`) | Valid User ID | Current User |
 | `--to-user` | The user ID of user that the system is switching to. (Requires `-e user-switch`) | Valid User ID | |
+| `--prefix` | The prefix for the trace file. | Any valid filename prefix | `trace` |
 | `--symbols` | Specifies the path to the symbols library. (Requires `-p simpleperf`) | Path to symbols | |
 | `--trigger-names` | Specifies the names of triggers for Perfetto background tracing. Adds multiple trigger names. | `<name1> ... <nameN>` | |
 | `--trigger-timeout-ms` | Specifies the time in milliseconds for Perfetto to wait for a trigger before ending. | Integer | 604800000 (1 week) |
 | `--trigger-stop-delay-ms`| Specifies the time in ms to extend trace collection past a trigger event. If multiple triggers are present, you can include a different delay for each or one for them all. | `<delay1> ... <delayN>` | 1000 |
 | `--trigger-mode` | Specifies the trigger config mode. `stop` ends tracing after a trigger + delay. `start` begins tracing when a trigger is received and ends after delay. `clone` traces until timeout, returning tracing data every time a trigger is received. | `stop`, `start`, `clone`, `STOP_TRACING`, `START_TRACING`, `CLONE_SNAPSHOT` | `STOP_TRACING` |
+| `--script` | Run a host-side script during tracing. The trace will automatically stop when the script exits. Can be an inline command string, a path to an executable script file, or omitted to read the script from stdin. | Inline command, filepath, or stdin | |
 
 ---
 

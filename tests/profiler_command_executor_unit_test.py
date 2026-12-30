@@ -14,17 +14,21 @@
 # limitations under the License.
 #
 
+import io
 import os
 import unittest
 import signal
 import subprocess
 import time
+import pathlib
+from contextlib import redirect_stderr
 from unittest import mock
 from src.base import ValidationError
-from src.device import AndroidDevice
+from src.device import AndroidDevice, OsCodes, QnxDevice
 from src.profiler import (DEFAULT_DUR_MS, DEFAULT_OUT_DIR, get_executor,
                           ProfilerCommand)
-from tests.test_utils import generate_mock_completed_process, parameterized_profiler
+from tests.test_utils import (generate_mock_completed_process,
+                              parameterized_profiler, run_cli)
 
 PROFILER_COMMAND_TYPE = "profiler"
 TEST_ERROR_MSG = "test-error"
@@ -32,9 +36,10 @@ TEST_EXCEPTION = Exception(TEST_ERROR_MSG)
 TEST_VALIDATION_ERROR = ValidationError(TEST_ERROR_MSG, None)
 TEST_SERIAL = "test-serial"
 DEFAULT_PERFETTO_CONFIG = "default"
-TEST_USER_ID_1 = 0
-TEST_USER_ID_2 = 1
-TEST_USER_ID_3 = 2
+TEST_SYSTEM_USER_ID = 0
+TEST_USER_ID_1 = 10
+TEST_USER_ID_2 = 11
+TEST_USER_ID_3 = 12
 TEST_PACKAGE_1 = "test-package-1"
 TEST_PACKAGE_2 = "test-package-2"
 TEST_PACKAGE_3 = "test-package-3"
@@ -50,17 +55,26 @@ class ProfilerCommandExecutorUnitTest(unittest.TestCase):
                                    DEFAULT_OUT_DIR, DEFAULT_DUR_MS, None, 1,
                                    None, DEFAULT_PERFETTO_CONFIG, None, False,
                                    None, None, None, None, None, None, None,
-                                   None, None, None)
+                                   None, None, None, "trace")
     self.executor = get_executor("custom")
     if profiler == "simpleperf":
       self.command.symbols = "/"
-      self.command.scripts_path = "/"
+      self.command.simpleperf_scripts_dir = "/"
+      # Don't create the gecko trace file that the simpleperf output goes to.
+      open_patcher = mock.patch("src.utils.open", mock.mock_open(), create=True)
+      open_patcher.start()
+      self.addCleanup(open_patcher.stop)
     self.mock_device = mock.create_autospec(AndroidDevice, instance=True)
+    self.mock_device.os.return_value = OsCodes.OS_ANDROID
     self.mock_device.setup_perfetto.return_value = None
     self.mock_device.get_android_sdk_version.return_value = (
         ANDROID_SDK_VERSION_T)
     self.mock_device.create_directory.return_value = None
     self.mock_device.id.return_value = TEST_SERIAL
+    self.mock_device.is_headless_system_user_mode.return_value = False
+    self.mock_device.get_system_user.return_value = TEST_SYSTEM_USER_ID
+    self.mock_process = mock.Mock()
+    self.mock_process.is_running.return_value = False
     self.mock_sleep_patcher = mock.patch.object(
         time, 'sleep', return_value=None)
     self.mock_sleep_patcher.start()
@@ -74,19 +88,18 @@ class ProfilerCommandExecutorUnitTest(unittest.TestCase):
 
   @parameterized_profiler(setup_func=setUpSubtest)
   @mock.patch.object(subprocess, "run", autospec=True)
-  @mock.patch.object(subprocess, "Popen", autospec=True)
   @mock.patch.object(os.path, "exists", autospec=True)
   def test_execute_one_profiler_run_and_use_ui_success(self, profiler,
-                                                       mock_exists,
-                                                       mock_process, mock_run):
+                                                       mock_exists, mock_run):
     with (mock.patch("src.profiler.open_trace", autospec=True) as
           mock_open_trace):
       mock_open_trace.return_value = None
       self.command.use_ui = True
+
       if profiler == "perfetto":
-        self.mock_device.start_perfetto_trace.side_effect = mock_process
+        self.mock_device.start_perfetto_trace.return_value = self.mock_process
       else:
-        self.mock_device.start_simpleperf_trace.side_effect = mock_process
+        self.mock_device.start_simpleperf_trace.return_value = self.mock_process
       mock_exists.return_value = True
       mock_run.return_value = generate_mock_completed_process()
 
@@ -97,26 +110,26 @@ class ProfilerCommandExecutorUnitTest(unittest.TestCase):
 
   @parameterized_profiler(setup_func=setUpSubtest)
   @mock.patch.object(subprocess, "run", autospec=True)
-  @mock.patch.object(subprocess, "Popen", autospec=True)
   @mock.patch.object(os.path, "exists", autospec=True)
   def test_execute_one_profiler_run_no_dur_ms_success(self, profiler,
-                                                      mock_exists, mock_process,
-                                                      mock_run):
+                                                      mock_exists, mock_run):
 
-    def poll():
+    def is_running():
       # Send the SIGINT signal to the process to simulate a user pressing CTRL+C
       os.kill(os.getpid(), signal.SIGINT)
-      return None
+      return True
 
     with (mock.patch("src.profiler.open_trace", autospec=True) as
           mock_open_trace):
       self.command.dur_ms = None
       mock_open_trace.return_value = None
-      mock_process.poll = poll
+
+      self.mock_process.is_running.side_effect = is_running
+
       if profiler == "perfetto":
-        self.mock_device.start_perfetto_trace.side_effect = mock_process
+        self.mock_device.start_perfetto_trace.return_value = self.mock_process
       else:
-        self.mock_device.start_simpleperf_trace.side_effect = mock_process
+        self.mock_device.start_simpleperf_trace.return_value = self.mock_process
       mock_exists.return_value = True
       mock_run.return_value = generate_mock_completed_process()
 
@@ -126,15 +139,13 @@ class ProfilerCommandExecutorUnitTest(unittest.TestCase):
       self.assertEqual(self.mock_device.pull_file.call_count, 1)
 
   @mock.patch.object(subprocess, "run", autospec=True)
-  @mock.patch.object(subprocess, "Popen", autospec=True)
   @mock.patch.object(os.path, "exists", autospec=True)
-  def test_execute_one_simpleperf_run_failure(self, mock_exists, mock_process,
-                                              mock_run):
+  def test_execute_one_simpleperf_run_failure(self, mock_exists, mock_run):
     self.setUpSubtest("simpleperf")
     with (mock.patch("src.profiler.open_trace", autospec=True) as
           mock_open_trace):
       mock_open_trace.return_value = None
-      self.mock_device.start_simpleperf_trace.return_value = mock_process
+      self.mock_device.start_simpleperf_trace.return_value = self.mock_process
       mock_exists.return_value = False
       mock_run.return_value = generate_mock_completed_process()
       self.command.use_ui = True
@@ -146,15 +157,14 @@ class ProfilerCommandExecutorUnitTest(unittest.TestCase):
 
   @parameterized_profiler(setup_func=setUpSubtest)
   @mock.patch.object(subprocess, "run", autospec=True)
-  @mock.patch.object(subprocess, "Popen", autospec=True)
   @mock.patch.object(os.path, "exists", autospec=True)
   def test_execute_one_profiler_run_no_ui_success(self, profiler, mock_exists,
-                                                  mock_process, mock_run):
+                                                  mock_run):
     self.command.use_ui = False
     if profiler == "perfetto":
-      self.mock_device.start_perfetto_trace.side_effect = mock_process
+      self.mock_device.start_perfetto_trace.return_value = self.mock_process
     else:
-      self.mock_device.start_simpleperf_trace.side_effect = mock_process
+      self.mock_device.start_simpleperf_trace.return_value = self.mock_process
     mock_exists.return_value = True
     mock_run.return_value = generate_mock_completed_process()
 
@@ -286,27 +296,26 @@ class ProfilerCommandExecutorUnitTest(unittest.TestCase):
     self.assertEqual(self.mock_device.pull_file.call_count, 0)
 
   @parameterized_profiler(setup_func=setUpSubtest)
-  @mock.patch.object(subprocess, "Popen", autospec=True)
-  def test_execute_process_poll_failure(self, profiler, mock_process):
+  def test_execute_process_is_running_failure(self, profiler):
     if profiler == "perfetto":
-      self.mock_device.start_perfetto_trace.side_effect = TEST_EXCEPTION
+      self.mock_device.start_perfetto_trace.return_value = self.mock_process
     else:
-      self.mock_device.start_simpleperf_trace.side_effect = TEST_EXCEPTION
-    mock_process.poll.side_effect = TEST_EXCEPTION
+      self.mock_device.start_simpleperf_trace.return_value = self.mock_process
+
+    self.mock_process.is_running.side_effect = TEST_EXCEPTION
 
     with self.assertRaises(Exception) as e:
       self.executor.execute(self.command, self.mock_device)
 
-    self.assertEqual(str(e.exception), TEST_ERROR_MSG)
-    self.assertEqual(self.mock_device.pull_file.call_count, 0)
+      self.assertEqual(str(e.exception), TEST_ERROR_MSG)
+      self.assertEqual(self.mock_device.pull_file.call_count, 0)
 
   @parameterized_profiler(setup_func=setUpSubtest)
-  @mock.patch.object(subprocess, "Popen", autospec=True)
-  def test_execute_pull_file_failure(self, profiler, mock_process):
+  def test_execute_pull_file_failure(self, profiler):
     if profiler == "perfetto":
-      self.mock_device.start_perfetto_trace.side_effect = mock_process
+      self.mock_device.start_perfetto_trace.return_value = self.mock_process
     else:
-      self.mock_device.start_simpleperf_trace.side_effect = mock_process
+      self.mock_device.start_simpleperf_trace.return_value = self.mock_process
     self.mock_device.pull_file.side_effect = TEST_EXCEPTION
 
     with self.assertRaises(Exception) as e:
@@ -326,13 +335,18 @@ class UserSwitchCommandExecutorUnitTest(unittest.TestCase):
                                    profiler, DEFAULT_OUT_DIR, DEFAULT_DUR_MS,
                                    None, 1, None, DEFAULT_PERFETTO_CONFIG, None,
                                    False, None, None, None, None, None, None,
-                                   None, None, None, None)
+                                   None, None, None, None, "trace")
     self.executor = get_executor("user-switch")
     self.current_user = TEST_USER_ID_3
     if profiler == "simpleperf":
       self.command.symbols = "/"
-      self.command.scripts_path = "/"
+      self.command.simpleperf_scripts_dir = "/"
+      # Don't create the gecko trace file that the simpleperf output goes to.
+      open_patcher = mock.patch("src.utils.open", mock.mock_open(), create=True)
+      open_patcher.start()
+      self.addCleanup(open_patcher.stop)
     self.mock_device = mock.create_autospec(AndroidDevice, instance=True)
+    self.mock_device.os.return_value = OsCodes.OS_ANDROID
     self.mock_device.user_exists.return_value = None
     self.mock_device.setup_perfetto.return_value = None
     self.mock_device.get_android_sdk_version.return_value = (
@@ -340,6 +354,10 @@ class UserSwitchCommandExecutorUnitTest(unittest.TestCase):
     self.mock_device.get_current_user.side_effect = lambda: self.current_user
     self.mock_device.create_directory.return_value = None
     self.mock_device.id.return_value = TEST_SERIAL
+    self.mock_device.is_headless_system_user_mode.return_value = False
+    self.mock_device.get_system_user.return_value = TEST_SYSTEM_USER_ID
+    self.mock_process = mock.Mock()
+    self.mock_process.is_running.return_value = False
     self.mock_poll_patcher = mock.patch(
         'src.profiler.poll_is_task_completed', return_value=True)
     self.mock_poll_patcher.start()
@@ -349,16 +367,15 @@ class UserSwitchCommandExecutorUnitTest(unittest.TestCase):
 
   @parameterized_profiler(setup_func=setUpSubtest)
   @mock.patch.object(subprocess, "run", autospec=True)
-  @mock.patch.object(subprocess, "Popen", autospec=True)
   @mock.patch.object(os.path, "exists", autospec=True)
   def test_execute_all_users_different_success(self, profiler, mock_exists,
-                                               mock_process, mock_run):
+                                               mock_run):
     self.command.from_user = TEST_USER_ID_1
     self.command.to_user = TEST_USER_ID_2
     if profiler == "perfetto":
-      self.mock_device.start_perfetto_trace.return_value = mock_process
+      self.mock_device.start_perfetto_trace.return_value = self.mock_process
     else:
-      self.mock_device.start_simpleperf_trace.return_value = mock_process
+      self.mock_device.start_simpleperf_trace.return_value = self.mock_process
     self.mock_device.perform_user_switch.side_effect = (
         lambda user: self.simulate_user_switch(user))
     mock_exists.return_value = True
@@ -372,14 +389,13 @@ class UserSwitchCommandExecutorUnitTest(unittest.TestCase):
     self.assertEqual(self.mock_device.pull_file.call_count, 1)
 
   @parameterized_profiler(setup_func=setUpSubtest)
-  @mock.patch.object(subprocess, "Popen", autospec=True)
-  def test_execute_perform_user_switch_failure(self, profiler, mock_process):
+  def test_execute_perform_user_switch_failure(self, profiler):
     self.command.from_user = TEST_USER_ID_2
     self.command.to_user = TEST_USER_ID_1
     if profiler == "perfetto":
-      self.mock_device.start_perfetto_trace.return_value = mock_process
+      self.mock_device.start_perfetto_trace.return_value = self.mock_process
     else:
-      self.mock_device.start_simpleperf_trace.return_value = mock_process
+      self.mock_device.start_simpleperf_trace.return_value = self.mock_process
     self.mock_device.perform_user_switch.side_effect = TEST_EXCEPTION
 
     with self.assertRaises(Exception) as e:
@@ -407,15 +423,60 @@ class UserSwitchCommandExecutorUnitTest(unittest.TestCase):
     self.assertEqual(self.mock_device.perform_user_switch.call_count, 0)
     self.assertEqual(self.mock_device.pull_file.call_count, 0)
 
+  @mock.patch('src.torq.get_device', autospec=True)
+  def test_execute_system_user_in_hsum_error(self, mock_get_device):
+    # Perfetto only: the HSUM check does not depend on the profiler, and running
+    # simpleperf through the CLI needs host-side setup (symbols and scripts).
+    self.setUpSubtest("perfetto")
+    mock_get_device.return_value = (self.mock_device, None)
+    self.mock_device.is_headless_system_user_mode.return_value = True
+    tmp_stderr = io.StringIO()
+
+    with redirect_stderr(tmp_stderr):
+      run_cli(f"torq -e user-switch --from-user {TEST_USER_ID_1} --to-user"
+              f" {TEST_SYSTEM_USER_ID} -p perfetto")
+
+    output = tmp_stderr.getvalue()
+    self.assertIn(
+        f"Cannot perform user-switch on device with serial {TEST_SERIAL}"
+        " running in Headless System User Mode (HSUM), where user"
+        f" {TEST_SYSTEM_USER_ID} is a non-interactive background system"
+        " user.", output)
+    self.assertIn("Choose an interactive user.", output)
+    self.assertEqual(self.mock_device.perform_user_switch.call_count, 0)
+    self.assertEqual(self.mock_device.pull_file.call_count, 0)
+
+  @mock.patch('src.torq.get_device', autospec=True)
+  def test_execute_non_android_device_error(self, mock_get_device):
+    # Perfetto only: simpleperf is not supported on non-Android devices.
+    self.setUpSubtest("perfetto")
+    mock_qnx_device = mock.create_autospec(QnxDevice, instance=True)
+    mock_qnx_device.os.return_value = OsCodes.OS_QNX
+    mock_qnx_device.id.return_value = TEST_SERIAL
+    mock_get_device.return_value = (mock_qnx_device, None)
+    tmp_stderr = io.StringIO()
+
+    with redirect_stderr(tmp_stderr):
+      run_cli(f"torq -e user-switch --to-user {TEST_USER_ID_2} -p perfetto")
+
+    output = tmp_stderr.getvalue()
+    self.assertIn(
+        f"Cannot perform user-switch on device with serial {TEST_SERIAL}"
+        " because user-switch is only supported on Android devices.", output)
+    self.assertIn("Use an Android device to perform a user-switch.", output)
+    mock_qnx_device.start_perfetto_trace.assert_not_called()
+
   @parameterized_profiler(setup_func=setUpSubtest)
   @mock.patch.object(subprocess, "run", autospec=True)
-  @mock.patch.object(subprocess, "Popen", autospec=True)
   @mock.patch.object(os.path, "exists", autospec=True)
   def test_execute_from_user_empty_success(self, profiler, mock_exists,
-                                           mock_process, mock_run):
+                                           mock_run):
     self.command.from_user = None
     self.command.to_user = TEST_USER_ID_2
-    self.mock_device.start_perfetto_trace.return_value = mock_process
+    if profiler == "perfetto":
+      self.mock_device.start_perfetto_trace.return_value = self.mock_process
+    else:
+      self.mock_device.start_simpleperf_trace.return_value = self.mock_process
     self.mock_device.perform_user_switch.side_effect = (
         lambda user: self.simulate_user_switch(user))
     mock_exists.return_value = True
@@ -449,17 +510,15 @@ class UserSwitchCommandExecutorUnitTest(unittest.TestCase):
 
   @parameterized_profiler(setup_func=setUpSubtest)
   @mock.patch.object(subprocess, "run", autospec=True)
-  @mock.patch.object(subprocess, "Popen", autospec=True)
   @mock.patch.object(os.path, "exists", autospec=True)
   def test_execute_from_user_is_current_user_success(self, profiler,
-                                                     mock_exists, mock_process,
-                                                     mock_run):
+                                                     mock_exists, mock_run):
     self.command.from_user = self.current_user
     self.command.to_user = TEST_USER_ID_2
     if profiler == "perfetto":
-      self.mock_device.start_perfetto_trace.return_value = mock_process
+      self.mock_device.start_perfetto_trace.return_value = self.mock_process
     else:
-      self.mock_device.start_simpleperf_trace.return_value = mock_process
+      self.mock_device.start_simpleperf_trace.return_value = self.mock_process
     self.mock_device.perform_user_switch.side_effect = (
         lambda user: self.simulate_user_switch(user))
     mock_exists.return_value = True
@@ -474,16 +533,15 @@ class UserSwitchCommandExecutorUnitTest(unittest.TestCase):
 
   @parameterized_profiler(setup_func=setUpSubtest)
   @mock.patch.object(subprocess, "run", autospec=True)
-  @mock.patch.object(subprocess, "Popen", autospec=True)
   @mock.patch.object(os.path, "exists", autospec=True)
   def test_execute_to_user_is_current_user_success(self, profiler, mock_exists,
-                                                   mock_process, mock_run):
+                                                   mock_run):
     self.command.from_user = TEST_USER_ID_1
     self.command.to_user = self.current_user
     if profiler == "perfetto":
-      self.mock_device.start_perfetto_trace.return_value = mock_process
+      self.mock_device.start_perfetto_trace.return_value = self.mock_process
     else:
-      self.mock_device.start_simpleperf_trace.return_value = mock_process
+      self.mock_device.start_simpleperf_trace.return_value = self.mock_process
     self.mock_device.perform_user_switch.side_effect = (
         lambda user: self.simulate_user_switch(user))
     mock_exists.return_value = True
@@ -504,9 +562,10 @@ class BootCommandExecutorUnitTest(unittest.TestCase):
                                    DEFAULT_OUT_DIR, TEST_DURATION, None, 1,
                                    None, DEFAULT_PERFETTO_CONFIG, TEST_DURATION,
                                    False, None, None, None, None, None, None,
-                                   None, None, None, None)
+                                   None, None, None, None, "trace")
     self.executor = get_executor("boot")
     self.mock_device = mock.create_autospec(AndroidDevice, instance=True)
+    self.mock_device.os.return_value = OsCodes.OS_ANDROID
     self.mock_device.is_process_running.return_value = False
     self.mock_device.setup_perfetto.return_value = None
     self.mock_device.get_android_sdk_version.return_value = (
@@ -634,12 +693,17 @@ class AppStartupExecutorUnitTest(unittest.TestCase):
                                    TEST_PACKAGE_1, 1, None,
                                    DEFAULT_PERFETTO_CONFIG, None, False, None,
                                    None, None, None, None, None, None, None,
-                                   None, None)
+                                   None, None, "trace")
     self.executor = get_executor("app-startup")
     if profiler == "simpleperf":
       self.command.symbols = "/"
-      self.command.scripts_path = "/"
+      self.command.simpleperf_scripts_dir = "/"
+      # Don't create the gecko trace file that the simpleperf output goes to.
+      open_patcher = mock.patch("src.utils.open", mock.mock_open(), create=True)
+      open_patcher.start()
+      self.addCleanup(open_patcher.stop)
     self.mock_device = mock.create_autospec(AndroidDevice, instance=True)
+    self.mock_device.os.return_value = OsCodes.OS_ANDROID
     self.mock_device.get_packages.return_value = [
         TEST_PACKAGE_1, TEST_PACKAGE_2
     ]
@@ -649,6 +713,8 @@ class AppStartupExecutorUnitTest(unittest.TestCase):
         ANDROID_SDK_VERSION_T)
     self.mock_device.create_directory.return_value = None
     self.mock_device.id.return_value = TEST_SERIAL
+    self.mock_process = mock.Mock()
+    self.mock_process.is_running.return_value = False
     self.mock_sleep_patcher = mock.patch.object(
         time, 'sleep', return_value=None)
     self.mock_sleep_patcher.start()
@@ -667,6 +733,10 @@ class AppStartupExecutorUnitTest(unittest.TestCase):
     mock_exists.return_value = True
     mock_run.return_value = generate_mock_completed_process()
     self.mock_device.start_package.return_value = None
+    if profiler == "perfetto":
+      self.mock_device.start_perfetto_trace.return_value = self.mock_process
+    else:
+      self.mock_device.start_simpleperf_trace.return_value = self.mock_process
 
     error = self.executor.execute(self.command, self.mock_device)
 
@@ -740,6 +810,10 @@ class AppStartupExecutorUnitTest(unittest.TestCase):
   def test_force_stop_package_failure(self, profiler):
     self.mock_device.start_package.return_value = None
     self.mock_device.force_stop_package.side_effect = TEST_EXCEPTION
+    if profiler == "perfetto":
+      self.mock_device.start_perfetto_trace.return_value = self.mock_process
+    else:
+      self.mock_device.start_simpleperf_trace.return_value = self.mock_process
 
     with self.assertRaises(Exception) as e:
       self.executor.execute(self.command, self.mock_device)
@@ -782,6 +856,120 @@ class AppStartupExecutorUnitTest(unittest.TestCase):
     else:
       self.assertEqual(self.mock_device.send_signal.call_count, 1)
     self.assertEqual(self.mock_device.pull_file.call_count, 0)
+
+
+class ScriptCommandExecutorUnitTest(unittest.TestCase):
+
+  def setUp(self):
+    self.command = ProfilerCommand(
+        PROFILER_COMMAND_TYPE,
+        "custom",
+        "perfetto",
+        DEFAULT_OUT_DIR,
+        DEFAULT_DUR_MS,
+        None,
+        1,
+        None,
+        DEFAULT_PERFETTO_CONFIG,
+        None,
+        False,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        "trace",
+        script=pathlib.Path("mock-script.sh"))
+    self.executor = get_executor(self.command.event, self.command.script)
+    self.mock_device = mock.create_autospec(AndroidDevice, instance=True)
+    self.mock_device.os.return_value = OsCodes.OS_ANDROID
+    self.mock_device.setup_perfetto.return_value = None
+    self.mock_device.get_android_sdk_version.return_value = (
+        ANDROID_SDK_VERSION_T)
+    self.mock_device.id.return_value = TEST_SERIAL
+    self.mock_process = mock.Mock()
+    self.mock_process.is_running.return_value = False
+    self.mock_device.is_process_running.return_value = True
+
+    self.mock_sleep_patcher = mock.patch.object(
+        time, 'sleep', return_value=None)
+    self.mock_sleep_patcher.start()
+    self.mock_poll_patcher = mock.patch(
+        'src.profiler.poll_is_task_completed', return_value=True)
+    self.mock_poll_patcher.start()
+
+  def tearDown(self):
+    self.mock_sleep_patcher.stop()
+    self.mock_poll_patcher.stop()
+
+  @mock.patch.object(subprocess, "Popen", autospec=True)
+  def test_execute_script_file_success(self, mock_popen):
+    self.mock_device.start_perfetto_trace.return_value = self.mock_process
+    mock_process = mock.Mock()
+    mock_process.poll.side_effect = [None, 0]
+    mock_process.wait.return_value = 0
+    mock_popen.return_value = mock_process
+
+    error = self.executor.execute(self.command, self.mock_device)
+
+    self.assertEqual(error, None)
+    mock_popen.assert_called_once_with(["mock-script.sh"], env=mock.ANY)
+    args, kwargs = mock_popen.call_args
+    self.assertEqual(kwargs["env"]["ANDROID_SERIAL"], TEST_SERIAL)
+    self.mock_device.kill_process.assert_called_once_with("perfetto")
+
+  @mock.patch.object(subprocess, "Popen", autospec=True)
+  def test_execute_script_file_permission_error(self, mock_popen):
+    self.mock_device.start_perfetto_trace.return_value = self.mock_process
+    mock_popen.side_effect = PermissionError("Permission denied")
+
+    error = self.executor.execute(self.command, self.mock_device)
+
+    self.assertNotEqual(error, None)
+    self.assertTrue("Permission denied" in error.message)
+    mock_popen.assert_called_once()
+    self.mock_device.kill_process.assert_called_once_with("perfetto")
+
+  @mock.patch.object(subprocess, "Popen", autospec=True)
+  def test_execute_script_file_failure(self, mock_popen):
+    self.mock_device.start_perfetto_trace.return_value = self.mock_process
+    mock_process = mock.Mock()
+    mock_process.poll.side_effect = [None, 1]
+    mock_process.wait.return_value = 1
+    mock_popen.return_value = mock_process
+
+    error = self.executor.execute(self.command, self.mock_device)
+
+    self.assertNotEqual(error, None)
+    self.assertTrue("Failed to execute script file" in error.message)
+    mock_popen.assert_called_once()
+    self.mock_device.kill_process.assert_called_once_with("perfetto")
+
+  @mock.patch.object(subprocess, "Popen", autospec=True)
+  def test_execute_inline_script_success(self, mock_popen):
+    self.command.script = "sleep 10"
+    self.mock_device.start_perfetto_trace.return_value = self.mock_process
+    mock_process = mock.Mock()
+    mock_process.stdin = mock.Mock()
+    mock_process.poll.side_effect = [None, 0]
+    mock_process.wait.return_value = 0
+    mock_popen.return_value = mock_process
+
+    error = self.executor.execute(self.command, self.mock_device)
+
+    self.assertEqual(error, None)
+    mock_popen.assert_called_once_with(["/bin/sh"],
+                                       env=mock.ANY,
+                                       stdin=subprocess.PIPE,
+                                       text=True)
+    args, kwargs = mock_popen.call_args
+    self.assertEqual(kwargs["env"]["ANDROID_SERIAL"], TEST_SERIAL)
+    self.mock_device.kill_process.assert_called_once_with("perfetto")
 
 
 if __name__ == '__main__':

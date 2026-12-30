@@ -23,10 +23,18 @@ from unittest import mock
 from src.config_builder import (build_default_config, build_custom_config,
                                 build_lightweight_config, build_memory_config)
 from src.profiler import DEFAULT_DUR_MS, ProfilerCommand
-from tests.test_utils import generate_mock_completed_process, run_cli
+from tests.test_utils import (generate_mock_completed_process, parameterized,
+                              run_cli)
 
 TEST_FAILURE_MSG = "Test failure."
 TEST_DUR_MS = 9000
+TEST_DELIMITER = "TORQ_CONFIG_test"
+# A custom config that would run commands if a shell interpreted it.
+CUSTOM_CONFIG_WITH_SHELL_SYNTAX = ("duration_ms: 9000\n"
+                                   "# $(echo command substitution ran >&2)\n"
+                                   "# `echo backticks ran >&2`\n"
+                                   "EOF\n"
+                                   "echo here-document ended early >&2\n")
 INVALID_DUR_MS = "invalid-dur-ms"
 ANDROID_SDK_VERSION_T = 33
 ANDROID_SDK_VERSION_S_V2 = 32
@@ -522,6 +530,16 @@ CUSTOM_CONFIG_INVALID_DUR_MS = f'''\
 duration_ms: {INVALID_DUR_MS}
 {COMMON_CONFIG_ENDING_STRING}'''
 
+CUSTOM_CONFIG_ZERO_DUR_MS = f'''\
+{COMMON_CUSTOM_CONFIG_BEGINNING_STRING}
+duration_ms: 0
+{COMMON_CONFIG_ENDING_STRING}'''
+
+CUSTOM_CONFIG_COMMENTED_DUR_MS = f'''\
+{COMMON_CUSTOM_CONFIG_BEGINNING_STRING}
+# duration_ms: 0
+{COMMON_CONFIG_ENDING_STRING}'''
+
 CUSTOM_CONFIG_NO_DUR_MS = f'''\
 {COMMON_CUSTOM_CONFIG_BEGINNING_STRING}
 
@@ -614,7 +632,7 @@ class ConfigBuilderUnitTest(unittest.TestCase):
     self.command = ProfilerCommand(None, "custom", None, None, DEFAULT_DUR_MS,
                                    None, None, "test-path", None, None, None,
                                    None, None, None, None, None, None, None,
-                                   None, None, None)
+                                   None, None, None, "trace")
 
   def test_build_default_config_setting_valid_dur_ms(self):
     self.command.dur_ms = TEST_DUR_MS
@@ -774,30 +792,42 @@ class ConfigBuilderUnitTest(unittest.TestCase):
     self.assertEqual(error, None)
     self.assertEqual(config, DEFAULT_TRIGGER_CONFIG)
 
+  @mock.patch("secrets.token_hex", return_value="test")
   @mock.patch("builtins.open",
               mock.mock_open(read_data=CUSTOM_CONFIG_9000_DUR_MS))
-  def test_build_custom_config_extracting_valid_dur_ms(self):
-    config, error = build_custom_config(self.command)
+  def test_build_custom_config_extracting_valid_dur_ms(self, mock_token_hex):
+    self.command.dur_ms = None
 
-    self.assertEqual(error, None)
-    self.assertEqual(config, f"<<EOF\n\n{CUSTOM_CONFIG_9000_DUR_MS}\n\n\nEOF")
-    self.assertEqual(self.command.dur_ms, TEST_DUR_MS)
-
-  @mock.patch(
-      "builtins.open",
-      mock.mock_open(read_data=CUSTOM_CONFIG_9000_DUR_MS_WITH_WHITE_SPACE))
-  def test_build_custom_config_extracting_valid_dur_ms_with_white_space(self):
     config, error = build_custom_config(self.command)
 
     self.assertEqual(error, None)
     self.assertEqual(
-        config,
-        (f"<<EOF\n\n{CUSTOM_CONFIG_9000_DUR_MS_WITH_WHITE_SPACE}\n\n\nEOF"))
+        config, f"<<'{TEST_DELIMITER}'\n\n{CUSTOM_CONFIG_9000_DUR_MS}\n\n\n"
+        f"{TEST_DELIMITER}")
+    self.assertEqual(self.command.dur_ms, TEST_DUR_MS)
+
+  @mock.patch("secrets.token_hex", return_value="test")
+  @mock.patch(
+      "builtins.open",
+      mock.mock_open(read_data=CUSTOM_CONFIG_9000_DUR_MS_WITH_WHITE_SPACE))
+  def test_build_custom_config_extracting_valid_dur_ms_with_white_space(
+      self, mock_token_hex):
+    self.command.dur_ms = None
+
+    config, error = build_custom_config(self.command)
+
+    self.assertEqual(error, None)
+    self.assertEqual(config,
+                     (f"<<'{TEST_DELIMITER}'\n\n"
+                      f"{CUSTOM_CONFIG_9000_DUR_MS_WITH_WHITE_SPACE}\n\n\n"
+                      f"{TEST_DELIMITER}"))
     self.assertEqual(self.command.dur_ms, TEST_DUR_MS)
 
   @mock.patch("builtins.open",
               mock.mock_open(read_data=CUSTOM_CONFIG_INVALID_DUR_MS))
   def test_build_custom_config_extracting_invalid_dur_ms_error(self):
+    self.command.dur_ms = None
+
     config, error = build_custom_config(self.command)
 
     self.assertNotEqual(error, None)
@@ -810,17 +840,79 @@ class ConfigBuilderUnitTest(unittest.TestCase):
                      ("Make sure the perfetto config passed via arguments has a"
                       " valid duration_ms value."))
 
+  @parameterized([CUSTOM_CONFIG_9000_DUR_MS, CUSTOM_CONFIG_ZERO_DUR_MS])
+  def test_build_custom_config_dur_ms_conflict_error(self, custom_config):
+    with mock.patch("builtins.open", mock.mock_open(read_data=custom_config)):
+      config, error = build_custom_config(self.command)
+
+    self.assertEqual(config, None)
+    self.assertNotEqual(error, None)
+    self.assertEqual(
+        error.message,
+        ("Command is invalid because --dur-ms cannot be passed when custom"
+         " perfetto-config %s already specifies a duration_ms field." %
+         self.command.perfetto_config))
+    self.assertEqual(
+        error.suggestion,
+        ("Remove --dur-ms from the command or remove the duration_ms field"
+         " from %s." % self.command.perfetto_config))
+
+  @mock.patch("secrets.token_hex", return_value="test")
   @mock.patch("builtins.open",
               mock.mock_open(read_data=CUSTOM_CONFIG_NO_DUR_MS))
-  def test_build_custom_config_injecting_dur_ms(self):
+  def test_build_custom_config_injecting_dur_ms(self, mock_token_hex):
+    duration_string = "duration_ms: " + str(self.command.dur_ms)
+
+    config, error = build_custom_config(self.command)
+
+    self.assertEqual(error, None)
+    self.assertEqual(config,
+                     (f"<<'{TEST_DELIMITER}'\n\n{CUSTOM_CONFIG_NO_DUR_MS}"
+                      f"\n{duration_string}\n\n{TEST_DELIMITER}"))
+
+  @mock.patch("secrets.token_hex", return_value="test")
+  @mock.patch("builtins.open",
+              mock.mock_open(read_data=CUSTOM_CONFIG_COMMENTED_DUR_MS))
+  def test_build_custom_config_commented_dur_ms_injecting_cli_dur_ms(
+      self, mock_token_hex):
     duration_string = "duration_ms: " + str(self.command.dur_ms)
 
     config, error = build_custom_config(self.command)
 
     self.assertEqual(error, None)
     self.assertEqual(
-        config,
-        (f"<<EOF\n\n{CUSTOM_CONFIG_NO_DUR_MS}\n{duration_string}\n\nEOF"))
+        config, (f"<<'{TEST_DELIMITER}'\n\n{CUSTOM_CONFIG_COMMENTED_DUR_MS}"
+                 f"\n{duration_string}\n\n{TEST_DELIMITER}"))
+
+  @mock.patch("secrets.token_hex", return_value="test")
+  @mock.patch("builtins.open",
+              mock.mock_open(read_data=CUSTOM_CONFIG_NO_DUR_MS))
+  def test_build_custom_config_no_dur_ms_indefinite(self, mock_token_hex):
+    self.command.dur_ms = None
+
+    config, error = build_custom_config(self.command)
+
+    self.assertEqual(error, None)
+    self.assertEqual(self.command.dur_ms, None)
+    self.assertEqual(
+        config, f"<<'{TEST_DELIMITER}'\n\n{CUSTOM_CONFIG_NO_DUR_MS}\n\n\n"
+        f"{TEST_DELIMITER}")
+
+  def test_build_custom_config_is_not_interpreted_by_the_shell(self):
+    self.command.dur_ms = None
+    with mock.patch("builtins.open",
+                    mock.mock_open(read_data=CUSTOM_CONFIG_WITH_SHELL_SYNTAX)):
+      config, error = build_custom_config(self.command)
+
+    # Feed the config to a real shell the way torq does: the shell must not
+    # run anything in it or end it early.
+    output = subprocess.run(["sh", "-c", "cat " + config],
+                            capture_output=True,
+                            text=True,
+                            check=True)
+    self.assertEqual(error, None)
+    self.assertIn(CUSTOM_CONFIG_WITH_SHELL_SYNTAX, output.stdout)
+    self.assertEqual(output.stderr, "")
 
   @mock.patch.object(builtins, "open")
   def test_build_custom_config_parsing_error(self, mock_open_file):

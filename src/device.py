@@ -15,19 +15,22 @@
 #
 
 import math
-import os
-import sys
-import time
 from abc import ABC, abstractmethod
 from subprocess import DEVNULL
 from .base import ValidationError
-from .handle_input import HandleInput
-from .shell import AdbShell, OsCodes, get_shell, SshShell
+from .shell import AdbShell, OsCodes, get_shell
 from .utils import (PERFETTO_TRACE_FILE, poll_is_task_completed,
-                    POLLING_INTERVAL_SECS, run_subprocess, ShellExitCodes)
+                    POLLING_INTERVAL_SECS, ShellExitCodes)
 
+ANDROID_SYSTEM_USER_ID = 0
 BOOT_COMPLETED_TIME_OUT_SECS = 30
 SIMPLEPERF_TRACE_FILE = "/tmp/simpleperf-traces/perf.data"
+TRACED_ENABLE_PROP = "persist.traced.enable"
+TRACED_MACHINE_NAME_PROP = "traced.machine_name"
+TRACED_RELAY_PRODUCER_PORT_PROP = "traced.relay_producer_port"
+TRACED_RELAY_PORT_PROP = "traced_relay.relay_port"
+TRACED_HYPERVISOR_PROP = "ro.traced.hypervisor"
+TRACED_RELAY_FILE = "/system/bin/traced_relay"
 
 
 def get_device(serial, is_device_required):
@@ -113,6 +116,24 @@ class Device(ABC):
   def start_perfetto_trace(self, config):
     raise NotImplementedError
 
+  @abstractmethod
+  def set_traced_relay(self, relay_port, machine_name=None):
+    """Configures traced_relay, or disables it when relay_port is None.
+
+    Returns a ValidationError on failure, or None on success.
+    """
+    raise NotImplementedError
+
+  @abstractmethod
+  def set_traced_producer_relay_port(self,
+                                     relay_producer_port,
+                                     machine_name=None):
+    """Configures traced's relay producer port, or disables it if None.
+
+    Returns a ValidationError on failure, or None on success.
+    """
+    raise NotImplementedError
+
 
 class AndroidDevice(Device):
   """
@@ -140,6 +161,12 @@ class AndroidDevice(Device):
 
   def file_exists(self, file):
     output = self.shell.run(["shell", "ls", file],
+                            capture_output=True,
+                            ignore_returncodes=[ShellExitCodes.EX_FAILURE])
+    return not output.returncode
+
+  def is_executable(self, filepath):
+    output = self.shell.run(["shell", "test", "-x", filepath],
                             capture_output=True,
                             ignore_returncodes=[ShellExitCodes.EX_FAILURE])
     return not output.returncode
@@ -195,8 +222,15 @@ class AndroidDevice(Device):
                                     capture_output=True)
     return int(command_output.stdout.decode("utf-8").split()[0])
 
+  def get_system_user(self):
+    return ANDROID_SYSTEM_USER_ID
+
   def perform_user_switch(self, user):
     self.shell.run(["shell", "am", "switch-user", str(user)])
+
+  def is_headless_system_user_mode(self):
+    is_hsum_user_value = self.get_prop("ro.fw.mu.headless_system_user").lower()
+    return is_hsum_user_value in ("true", "1")
 
   def write_to_file(self, file_path, host_file_string):
     self.shell.run(["shell", f"cat > {file_path} {host_file_string}"])
@@ -207,9 +241,51 @@ class AndroidDevice(Device):
   def clear_prop(self, prop):
     self.shell.run(["shell", "setprop", prop, "\"\""])
 
+  def set_traced_relay(self, relay_port, machine_name=None):
+    if relay_port is None:
+      self.set_prop(TRACED_ENABLE_PROP, "1")
+      return None
+
+    if not self.file_exists(TRACED_RELAY_FILE):
+      return ValidationError(
+          "traced_relay binary is missing on secondary VM.",
+          "The secondary VM's Android build does not include traced_relay. Skipping VM unified tracing configuration."
+      )
+
+    if not self.is_executable(TRACED_RELAY_FILE):
+      return ValidationError(
+          "traced_relay binary is not executable on secondary VM.",
+          "The traced_relay binary exists but lacks executable permissions. Skipping VM unified tracing configuration."
+      )
+
+    if machine_name:
+      self.set_prop(TRACED_MACHINE_NAME_PROP, machine_name)
+    if len(self.get_prop(TRACED_HYPERVISOR_PROP)) == 0:
+      # Traced_relay can only be used in virtualized environments,
+      # therefore set the |TRACED_HYPERVISOR_PROP| to true if
+      # enabling traced_relay.
+      print(f"Setting sysprop \"{TRACED_HYPERVISOR_PROP}\" to \"true\".")
+      self.set_prop(TRACED_HYPERVISOR_PROP, "true")
+    self.set_prop(TRACED_RELAY_PORT_PROP, relay_port)
+    self.set_prop(TRACED_ENABLE_PROP, "2")
+    return None
+
+  def set_traced_producer_relay_port(self,
+                                     relay_producer_port,
+                                     machine_name=None):
+    self.set_prop(TRACED_ENABLE_PROP, "0")
+    if relay_producer_port is not None:
+      if machine_name:
+        self.set_prop(TRACED_MACHINE_NAME_PROP, machine_name)
+      self.set_prop(TRACED_RELAY_PRODUCER_PORT_PROP, relay_producer_port)
+    else:
+      self.clear_prop(TRACED_RELAY_PRODUCER_PORT_PROP)
+    self.set_prop(TRACED_ENABLE_PROP, "1")
+    return None
+
   def reboot(self):
     self.shell.run(["reboot"])
-    if not self.shell.wait_for_device():
+    if not self.shell.wait_for_device(timeout=BOOT_COMPLETED_TIME_OUT_SECS):
       raise Exception(("Device with serial %s took too long to start"
                        " rebooting." % self.shell.id()))
 
@@ -272,7 +348,7 @@ class AndroidDevice(Device):
   def get_prop(self, prop):
     return self.shell.run(
         ["shell", "getprop", prop],
-        capture_output=True).stdout.decode("utf-8").split("\n")[0]
+        capture_output=True).stdout.decode("utf-8").split("\n")[0].strip()
 
   def get_android_sdk_version(self):
     return int(self.get_prop("ro.build.version.sdk"))
@@ -360,9 +436,7 @@ class QnxDevice(Device):
     return not output.returncode
 
   def pull_file(self, filepath, host_file):
-    if isinstance(self.shell, SshShell):
-      return self.shell.pull_file(filepath, host_file)
-    raise NotImplementedError
+    return self.shell.pull_file(filepath, host_file)
 
   def remove_file(self, filepath):
     output = self.shell.run([f"{QnxDevice.QNX_PATH_ENV}; rm {filepath}"],
@@ -383,8 +457,9 @@ class QnxDevice(Device):
     self.kill_process("traced_relay")
     if not self.is_process_running("traced"):
       self.shell.popen(
-          f"{QnxDevice.QNX_PATH_ENV};"
+          f"{QnxDevice.QNX_PATH_ENV}; "
           "PERFETTO_PRODUCER_SOCK_NAME=/tmp/perfetto-producer traced",
+          stdout=DEVNULL,
           stderr=DEVNULL)
       self.kill_process("traced_qnx_probes")
       self.shell.popen(
@@ -401,6 +476,7 @@ class QnxDevice(Device):
     return self.shell.popen(
         f"{QnxDevice.QNX_PATH_ENV}; perfetto -c - --txt -o "
         f"{PERFETTO_TRACE_FILE} " + config,
+        stdout=DEVNULL,
         stderr=DEVNULL)
 
   def set_traced_producer_relay_port(self,
@@ -422,12 +498,14 @@ class QnxDevice(Device):
 
     self.shell.popen(
         f"{QnxDevice.QNX_PATH_ENV}; {' '.join(env_vars)} traced {enable_relay}",
+        stdout=DEVNULL,
         stderr=DEVNULL)
     self.kill_process("traced_qnx_probes")
     self.shell.popen(
         f"{QnxDevice.QNX_PATH_ENV}; traced_qnx_probes",
         stdout=DEVNULL,
         stderr=DEVNULL)
+    return None
 
   def set_traced_relay(self, relay_port, machine_name=None):
     self.kill_process("tracelogger")
@@ -442,6 +520,7 @@ class QnxDevice(Device):
       env_vars.append(f"PERFETTO_RELAY_SOCK_NAME={relay_port}")
       self.shell.popen(
           f"{QnxDevice.QNX_PATH_ENV}; {' '.join(env_vars)} traced_relay",
+          stdout=DEVNULL,
           stderr=DEVNULL)
     else:
       env_vars.append("PERFETTO_PRODUCER_SOCK_NAME=/tmp/perfetto-producer")
@@ -454,3 +533,4 @@ class QnxDevice(Device):
         f"{QnxDevice.QNX_PATH_ENV}; traced_qnx_probes",
         stdout=DEVNULL,
         stderr=DEVNULL)
+    return None

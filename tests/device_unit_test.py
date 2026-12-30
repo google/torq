@@ -19,16 +19,30 @@ import io
 import unittest
 import os
 import subprocess
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
 from unittest import mock
-from src.device import AndroidDevice, QnxDevice
+from src.device import (AndroidDevice, QnxDevice, TRACED_ENABLE_PROP,
+                        TRACED_HYPERVISOR_PROP, TRACED_MACHINE_NAME_PROP,
+                        TRACED_RELAY_FILE, TRACED_RELAY_PORT_PROP,
+                        TRACED_RELAY_PRODUCER_PORT_PROP)
 from src.profiler import ProfilerCommand
-from src.shell import AdbShell, OsCodes
+from src.shell import AdbShell, Shell
 from src.utils import ShellExitCodes
-from tests.test_utils import generate_adb_devices_result, generate_mock_completed_process, run_cli
+from tests.test_utils import generate_adb_devices_result, generate_mock_completed_process, parameterized, run_cli
 
 TEST_DEVICE_SERIAL = "test-device-serial"
 TEST_DEVICE_SERIAL2 = "test-device-serial2"
+# Serials reported by adb for USB, emulator, network and mDNS devices.
+TEST_VALID_DEVICE_SERIALS = [
+    "0123456789ABCDEF", "emulator-5554", "192.168.1.100:5555",
+    "adb-0123456789ABCDEF-a1B2c3._adb-tls-connect._tcp"
+]
+# Serials a malicious device could report to inject host shell commands.
+TEST_MALICIOUS_DEVICE_SERIALS = [
+    "X;touch /tmp/injected;:", "X$(touch /tmp/injected)",
+    "X`touch /tmp/injected`", "X|touch /tmp/injected", "X&&touch /tmp/injected",
+    "X>/tmp/injected"
+]
 TEST_FILE_PATH = "test-file-path"
 TEST_STRING_FILE = "test-string-file"
 TEST_FAILURE_MSG = "test-failure"
@@ -124,6 +138,31 @@ class DeviceUnitTest(unittest.TestCase):
       AdbShell.get_adb_devices()
 
     self.assertEqual(str(e.exception), TEST_FAILURE_MSG)
+
+  @mock.patch.object(subprocess, "run", autospec=True)
+  def test_get_adb_devices_returns_devices_with_valid_serial_formats(
+      self, mock_subprocess_run):
+    mock_subprocess_run.return_value = (
+        generate_adb_devices_result(TEST_VALID_DEVICE_SERIALS))
+
+    devices = AdbShell.get_adb_devices()
+
+    self.assertEqual(devices, TEST_VALID_DEVICE_SERIALS)
+
+  @parameterized(TEST_MALICIOUS_DEVICE_SERIALS)
+  @mock.patch.object(subprocess, "run", autospec=True)
+  def test_get_adb_devices_serial_with_shell_metacharacters_error(
+      self, malicious_serial, mock_subprocess_run):
+    mock_subprocess_run.return_value = (
+        generate_adb_devices_result([TEST_DEVICE_SERIAL, malicious_serial]))
+
+    with self.assertRaises(ValueError) as e:
+      AdbShell.get_adb_devices()
+
+    self.assertEqual(
+        str(e.exception),
+        "adb reported a device serial containing unexpected characters; "
+        "refusing to use it: %r" % malicious_serial)
 
   @mock.patch.object(subprocess, "run", autospec=True)
   def test_verify_serial_arg_in_devices(self, mock_subprocess_run):
@@ -250,6 +289,16 @@ class DeviceUnitTest(unittest.TestCase):
     self.assertEqual(error, None)
     self.assertEqual(serial, TEST_DEVICE_SERIAL2)
 
+  @mock.patch.dict(os.environ, {}, clear=True)
+  @mock.patch.object(subprocess, "run", autospec=True)
+  def test_get_default_serial_serial_with_shell_metacharacters_error(
+      self, mock_subprocess_run):
+    mock_subprocess_run.return_value = (
+        generate_adb_devices_result([TEST_MALICIOUS_DEVICE_SERIALS[0]]))
+
+    with self.assertRaises(ValueError):
+      AdbShell.get_default_serial()
+
   @mock.patch("src.shell.poll_is_task_completed", autospec=True)
   @mock.patch.object(subprocess, "run", autospec=True)
   def test_root_device_success(self, mock_subprocess_run,
@@ -330,7 +379,7 @@ class DeviceUnitTest(unittest.TestCase):
     mock_process = device.start_perfetto_trace("")
 
     # No exception is expected to be thrown
-    self.assertEqual(mock_process, mock_subprocess_popen.return_value)
+    self.assertEqual(mock_process.process, mock_subprocess_popen.return_value)
 
   @mock.patch.object(subprocess, "Popen", autospec=True)
   def test_start_perfetto_trace_failure(self, mock_subprocess_popen):
@@ -351,11 +400,11 @@ class DeviceUnitTest(unittest.TestCase):
     command = ProfilerCommand("profiler", "custom", None, None, 10000, None,
                               None, ["cpu-cycles"], None, None, None, None,
                               None, None, None, None, None, None, None, None,
-                              None)
+                              None, "trace")
     mock_process = device.start_simpleperf_trace(command)
 
     # No exception is expected to be thrown
-    self.assertEqual(mock_process, mock_subprocess_popen.return_value)
+    self.assertEqual(mock_process.process, mock_subprocess_popen.return_value)
 
   @mock.patch.object(subprocess, "Popen", autospec=True)
   def test_start_simpleperf_trace_failure(self, mock_subprocess_popen):
@@ -364,7 +413,7 @@ class DeviceUnitTest(unittest.TestCase):
     command = ProfilerCommand("profiler", "custom", None, None, 10000, None,
                               None, ["cpu-cycles"], None, None, None, None,
                               None, None, None, None, None, None, None, None,
-                              None)
+                              None, "trace")
 
     with self.assertRaises(Exception) as e:
       device.start_simpleperf_trace(command)
@@ -516,6 +565,248 @@ class DeviceUnitTest(unittest.TestCase):
       device.set_prop(TEST_PROP, TEST_PROP_VALUE)
 
     self.assertEqual(str(e.exception), TEST_FAILURE_MSG)
+
+  @mock.patch.object(subprocess, "run", autospec=True)
+  def test_clear_prop_success(self, mock_subprocess_run):
+    mock_subprocess_run.return_value = generate_mock_completed_process()
+    device = AndroidDevice(AdbShell(TEST_DEVICE_SERIAL))
+
+    device.clear_prop(TEST_PROP)
+
+    self.assertEqual(mock_subprocess_run.call_args.args[0], [
+        "adb", "-s", TEST_DEVICE_SERIAL, "shell", "setprop", TEST_PROP, "\"\""
+    ])
+
+  @mock.patch.object(subprocess, "run", autospec=True)
+  def test_set_traced_relay_enable_sets_hypervisor_prop(self,
+                                                        mock_subprocess_run):
+    mock_subprocess_run.side_effect = [
+        generate_mock_completed_process(),  # ls traced_relay
+        generate_mock_completed_process(),  # test -x traced_relay
+        generate_mock_completed_process(stdout_string=b"\n"),  # getprop
+        generate_mock_completed_process(),  # setprop ro.traced.hypervisor
+        generate_mock_completed_process(),  # setprop traced_relay.relay_port
+        generate_mock_completed_process(),  # setprop persist.traced.enable
+    ]
+    device = AndroidDevice(AdbShell(TEST_DEVICE_SERIAL))
+    tmp_stdout = io.StringIO()
+
+    with redirect_stdout(tmp_stdout):
+      error = device.set_traced_relay("vsock://4:30001")
+
+    self.assertIsNone(error)
+    self.assertIn(f'Setting sysprop "{TRACED_HYPERVISOR_PROP}" to "true".',
+                  tmp_stdout.getvalue())
+    self.assertEqual(
+        [call.args[0] for call in mock_subprocess_run.call_args_list], [
+            ["adb", "-s", TEST_DEVICE_SERIAL, "shell", "ls", TRACED_RELAY_FILE],
+            [
+                "adb", "-s", TEST_DEVICE_SERIAL, "shell", "test", "-x",
+                TRACED_RELAY_FILE
+            ],
+            [
+                "adb", "-s", TEST_DEVICE_SERIAL, "shell", "getprop",
+                TRACED_HYPERVISOR_PROP
+            ],
+            [
+                "adb", "-s", TEST_DEVICE_SERIAL, "shell", "setprop",
+                TRACED_HYPERVISOR_PROP, "true"
+            ],
+            [
+                "adb", "-s", TEST_DEVICE_SERIAL, "shell", "setprop",
+                TRACED_RELAY_PORT_PROP, "vsock://4:30001"
+            ],
+            [
+                "adb", "-s", TEST_DEVICE_SERIAL, "shell", "setprop",
+                TRACED_ENABLE_PROP, "2"
+            ],
+        ])
+
+  @mock.patch.object(subprocess, "run", autospec=True)
+  def test_set_traced_relay_enable_with_machine_name_and_hypervisor_set(
+      self, mock_subprocess_run):
+    mock_subprocess_run.side_effect = [
+        generate_mock_completed_process(),  # ls traced_relay
+        generate_mock_completed_process(),  # test -x traced_relay
+        generate_mock_completed_process(),  # setprop traced.machine_name
+        generate_mock_completed_process(stdout_string=b"true\n"),  # getprop
+        generate_mock_completed_process(),  # setprop traced_relay.relay_port
+        generate_mock_completed_process(),  # setprop persist.traced.enable
+    ]
+    device = AndroidDevice(AdbShell(TEST_DEVICE_SERIAL))
+    tmp_stdout = io.StringIO()
+
+    with redirect_stdout(tmp_stdout):
+      error = device.set_traced_relay("0.0.0.0:30001", "guest_name")
+
+    self.assertIsNone(error)
+    self.assertEqual(tmp_stdout.getvalue(), "")
+    self.assertEqual(
+        [call.args[0] for call in mock_subprocess_run.call_args_list], [
+            ["adb", "-s", TEST_DEVICE_SERIAL, "shell", "ls", TRACED_RELAY_FILE],
+            [
+                "adb", "-s", TEST_DEVICE_SERIAL, "shell", "test", "-x",
+                TRACED_RELAY_FILE
+            ],
+            [
+                "adb", "-s", TEST_DEVICE_SERIAL, "shell", "setprop",
+                TRACED_MACHINE_NAME_PROP, "guest_name"
+            ],
+            [
+                "adb", "-s", TEST_DEVICE_SERIAL, "shell", "getprop",
+                TRACED_HYPERVISOR_PROP
+            ],
+            [
+                "adb", "-s", TEST_DEVICE_SERIAL, "shell", "setprop",
+                TRACED_RELAY_PORT_PROP, "0.0.0.0:30001"
+            ],
+            [
+                "adb", "-s", TEST_DEVICE_SERIAL, "shell", "setprop",
+                TRACED_ENABLE_PROP, "2"
+            ],
+        ])
+
+  @mock.patch.object(subprocess, "run", autospec=True)
+  def test_set_traced_relay_enable_missing_binary_error(self,
+                                                        mock_subprocess_run):
+    mock_subprocess_run.return_value = generate_mock_completed_process(
+        returncode=ShellExitCodes.EX_FAILURE.value)
+    device = AndroidDevice(AdbShell(TEST_DEVICE_SERIAL))
+
+    error = device.set_traced_relay("vsock://4:30001")
+
+    self.assertIsNotNone(error)
+    self.assertEqual(error.message,
+                     "traced_relay binary is missing on secondary VM.")
+    self.assertEqual(
+        error.suggestion,
+        "The secondary VM's Android build does not include traced_relay. "
+        "Skipping VM unified tracing configuration.")
+    self.assertEqual(
+        [call.args[0] for call in mock_subprocess_run.call_args_list], [
+            ["adb", "-s", TEST_DEVICE_SERIAL, "shell", "ls", TRACED_RELAY_FILE],
+        ])
+
+  @mock.patch.object(subprocess, "run", autospec=True)
+  def test_set_traced_relay_enable_not_executable_error(self,
+                                                        mock_subprocess_run):
+    mock_subprocess_run.side_effect = [
+        generate_mock_completed_process(),  # ls traced_relay
+        generate_mock_completed_process(
+            returncode=ShellExitCodes.EX_FAILURE.value),  # test -x
+    ]
+    device = AndroidDevice(AdbShell(TEST_DEVICE_SERIAL))
+
+    error = device.set_traced_relay("vsock://4:30001")
+
+    self.assertIsNotNone(error)
+    self.assertEqual(error.message,
+                     "traced_relay binary is not executable on secondary VM.")
+    self.assertEqual(
+        error.suggestion,
+        "The traced_relay binary exists but lacks executable permissions. "
+        "Skipping VM unified tracing configuration.")
+    self.assertEqual(
+        [call.args[0] for call in mock_subprocess_run.call_args_list], [
+            ["adb", "-s", TEST_DEVICE_SERIAL, "shell", "ls", TRACED_RELAY_FILE],
+            [
+                "adb", "-s", TEST_DEVICE_SERIAL, "shell", "test", "-x",
+                TRACED_RELAY_FILE
+            ],
+        ])
+
+  @mock.patch.object(subprocess, "run", autospec=True)
+  def test_set_traced_relay_disable(self, mock_subprocess_run):
+    mock_subprocess_run.return_value = generate_mock_completed_process()
+    device = AndroidDevice(AdbShell(TEST_DEVICE_SERIAL))
+
+    error = device.set_traced_relay(None)
+
+    self.assertIsNone(error)
+    self.assertEqual(
+        [call.args[0] for call in mock_subprocess_run.call_args_list], [
+            [
+                "adb", "-s", TEST_DEVICE_SERIAL, "shell", "setprop",
+                TRACED_ENABLE_PROP, "1"
+            ],
+        ])
+
+  @mock.patch.object(subprocess, "run", autospec=True)
+  def test_set_traced_producer_relay_port_enable(self, mock_subprocess_run):
+    mock_subprocess_run.return_value = generate_mock_completed_process()
+    device = AndroidDevice(AdbShell(TEST_DEVICE_SERIAL))
+
+    error = device.set_traced_producer_relay_port("vsock://-1:30001")
+
+    self.assertIsNone(error)
+    self.assertEqual(
+        [call.args[0] for call in mock_subprocess_run.call_args_list], [
+            [
+                "adb", "-s", TEST_DEVICE_SERIAL, "shell", "setprop",
+                TRACED_ENABLE_PROP, "0"
+            ],
+            [
+                "adb", "-s", TEST_DEVICE_SERIAL, "shell", "setprop",
+                TRACED_RELAY_PRODUCER_PORT_PROP, "vsock://-1:30001"
+            ],
+            [
+                "adb", "-s", TEST_DEVICE_SERIAL, "shell", "setprop",
+                TRACED_ENABLE_PROP, "1"
+            ],
+        ])
+
+  @mock.patch.object(subprocess, "run", autospec=True)
+  def test_set_traced_producer_relay_port_enable_with_machine_name(
+      self, mock_subprocess_run):
+    mock_subprocess_run.return_value = generate_mock_completed_process()
+    device = AndroidDevice(AdbShell(TEST_DEVICE_SERIAL))
+
+    error = device.set_traced_producer_relay_port("0.0.0.0:30001", "main")
+
+    self.assertIsNone(error)
+    self.assertEqual(
+        [call.args[0] for call in mock_subprocess_run.call_args_list], [
+            [
+                "adb", "-s", TEST_DEVICE_SERIAL, "shell", "setprop",
+                TRACED_ENABLE_PROP, "0"
+            ],
+            [
+                "adb", "-s", TEST_DEVICE_SERIAL, "shell", "setprop",
+                TRACED_MACHINE_NAME_PROP, "main"
+            ],
+            [
+                "adb", "-s", TEST_DEVICE_SERIAL, "shell", "setprop",
+                TRACED_RELAY_PRODUCER_PORT_PROP, "0.0.0.0:30001"
+            ],
+            [
+                "adb", "-s", TEST_DEVICE_SERIAL, "shell", "setprop",
+                TRACED_ENABLE_PROP, "1"
+            ],
+        ])
+
+  @mock.patch.object(subprocess, "run", autospec=True)
+  def test_set_traced_producer_relay_port_disable(self, mock_subprocess_run):
+    mock_subprocess_run.return_value = generate_mock_completed_process()
+    device = AndroidDevice(AdbShell(TEST_DEVICE_SERIAL))
+
+    error = device.set_traced_producer_relay_port(None)
+
+    self.assertIsNone(error)
+    self.assertEqual(
+        [call.args[0] for call in mock_subprocess_run.call_args_list], [
+            [
+                "adb", "-s", TEST_DEVICE_SERIAL, "shell", "setprop",
+                TRACED_ENABLE_PROP, "0"
+            ],
+            [
+                "adb", "-s", TEST_DEVICE_SERIAL, "shell", "setprop",
+                TRACED_RELAY_PRODUCER_PORT_PROP, "\"\""
+            ],
+            [
+                "adb", "-s", TEST_DEVICE_SERIAL, "shell", "setprop",
+                TRACED_ENABLE_PROP, "1"
+            ],
+        ])
 
   @mock.patch("src.shell.poll_is_task_completed", autospec=True)
   @mock.patch.object(subprocess, "run", autospec=True)
@@ -894,6 +1185,22 @@ class DeviceUnitTest(unittest.TestCase):
     self.assertFalse(device.file_exists("perfetto"))
 
   @mock.patch.object(subprocess, "run", autospec=True)
+  def test_is_executable_success(self, mock_subprocess_run):
+    mock_subprocess_run.return_value = generate_mock_completed_process()
+    device = AndroidDevice(AdbShell(TEST_DEVICE_SERIAL))
+
+    self.assertTrue(device.is_executable(TRACED_RELAY_FILE))
+
+  @mock.patch.object(subprocess, "run", autospec=True)
+  def test_is_executable_failure(self, mock_subprocess_run):
+    mock_subprocess_run.return_value = (
+        generate_mock_completed_process(
+            returncode=ShellExitCodes.EX_FAILURE.value))
+    device = AndroidDevice(AdbShell(TEST_DEVICE_SERIAL))
+
+    self.assertFalse(device.is_executable(TRACED_RELAY_FILE))
+
+  @mock.patch.object(subprocess, "run", autospec=True)
   def test_adb_exists(self, mock_subprocess_run):
     mock_subprocess_run.return_value = (
         generate_mock_completed_process(
@@ -908,7 +1215,26 @@ class DeviceUnitTest(unittest.TestCase):
 
     output = tmp_stderr.getvalue()
     self.assertIn("The URI scheme 'http' is not supported.", output)
-    self.assertIn("The only supported URI scheme is 'ssh'.", output)
+    self.assertIn("The only supported URI schemes are 'ssh' and 'tty'.", output)
+
+  @mock.patch("src.torq.execute_command", autospec=True)
+  @mock.patch.object(subprocess, "run", autospec=True)
+  def test_get_shell_adb_tcp_connection(self, mock_subprocess_run,
+                                        mock_execute_command):
+    mock_subprocess_run.return_value = (
+        generate_adb_devices_result(["localhost:5558"]))
+    mock_execute_command.return_value = None
+
+    tmp_stderr = io.StringIO()
+    with redirect_stderr(tmp_stderr):
+      run_cli("torq --serial localhost:5558")
+
+    output = tmp_stderr.getvalue()
+    self.assertEqual(output, "")
+    self.assertTrue(mock_execute_command.called)
+    self.assertIsInstance(mock_execute_command.call_args[0][1], AndroidDevice)
+    self.assertEqual(mock_execute_command.call_args[0][1].id(),
+                     "localhost:5558")
 
   @mock.patch("src.torq.execute_command", autospec=True)
   @mock.patch("src.shell.run_subprocess", autospec=True)
@@ -957,6 +1283,204 @@ class DeviceUnitTest(unittest.TestCase):
 
     self.assertEqual(e.exception.args[0],
                      "SshShell: failed to get the os: error: 1")
+
+  @mock.patch("src.torq.execute_command", autospec=True)
+  @mock.patch("src.shell.run_subprocess", autospec=True)
+  def test_tty_shell_get_os_qnx(self, mock_run_subprocess,
+                                mock_execute_command):
+    mock_run_subprocess.return_value = generate_mock_completed_process(b"QNX\n")
+    mock_execute_command.return_value = None
+
+    tmp_stderr = io.StringIO()
+    with redirect_stderr(tmp_stderr):
+      run_cli("torq --serial tty:///dev/ttyUSB0")
+
+    output = tmp_stderr.getvalue()
+    self.assertEqual(output, "")
+
+    mock_run_subprocess.assert_called_with(
+        ["torq-serial", "-d", "/dev/ttyUSB0", "-c", "uname"],
+        [ShellExitCodes.EX_FAILURE, ShellExitCodes.EX_NOTFOUND], None, None,
+        None, None, True, False, None, None, None, None, None, None, None)
+
+    self.assertTrue(mock_execute_command.called)
+    self.assertIsInstance(mock_execute_command.call_args[0][1], QnxDevice)
+
+  @mock.patch("src.shell.run_subprocess", autospec=True)
+  def test_tty_shell_get_os_unknown(self, mock_run_subprocess):
+    mock_run_subprocess.return_value = generate_mock_completed_process(
+        b"Linux\n")
+
+    tmp_stderr = io.StringIO()
+    with redirect_stderr(tmp_stderr):
+      run_cli("torq --serial tty:///dev/ttyUSB0")
+
+    output = tmp_stderr.getvalue()
+    self.assertIn(
+        "Device 'tty:///dev/ttyUSB0' runs an unsupported operating system.",
+        output)
+    self.assertIn("The supported operating systems are: Android, Qnx", output)
+
+  @mock.patch("src.shell.run_subprocess", autospec=True)
+  def test_tty_shell_get_os_failure(self, mock_run_subprocess):
+    mock_run_subprocess.return_value = generate_mock_completed_process(
+        returncode=ShellExitCodes.EX_FAILURE.value)
+
+    with self.assertRaises(Exception) as e:
+      run_cli("torq --serial tty:///dev/ttyUSB0")
+
+    self.assertEqual(e.exception.args[0],
+                     "TtyShell: failed to get the OS (exitcode: 1):\n")
+
+  def test_qnx_set_traced_relay_enable(self):
+    mock_shell = mock.create_autospec(Shell, instance=True)
+    mock_shell.run.return_value = generate_mock_completed_process(
+        stdout_string=b"pid\n1234\n")
+    device = QnxDevice(mock_shell)
+
+    error = device.set_traced_relay("vsock://4:30001")
+
+    self.assertIsNone(error)
+    self.assertEqual([call.args[0] for call in mock_shell.run.call_args_list], [
+        [f"{QnxDevice.QNX_PATH_ENV}; pidin -p tracelogger -f a"],
+        [f"{QnxDevice.QNX_PATH_ENV}; kill -SIGTERM 1234"],
+        [f"{QnxDevice.QNX_PATH_ENV}; pidin -p traced -f a"],
+        [f"{QnxDevice.QNX_PATH_ENV}; kill -SIGTERM 1234"],
+        [f"{QnxDevice.QNX_PATH_ENV}; pidin -p traced_relay -f a"],
+        [f"{QnxDevice.QNX_PATH_ENV}; kill -SIGTERM 1234"],
+        [f"{QnxDevice.QNX_PATH_ENV}; pidin -p traced_qnx_probes -f a"],
+        [f"{QnxDevice.QNX_PATH_ENV}; kill -SIGTERM 1234"],
+    ])
+    self.assertEqual(mock_shell.popen.call_args_list, [
+        mock.call(
+            f"{QnxDevice.QNX_PATH_ENV}; "
+            "PERFETTO_RELAY_SOCK_NAME=vsock://4:30001 traced_relay",
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL),
+        mock.call(
+            f"{QnxDevice.QNX_PATH_ENV}; traced_qnx_probes",
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL),
+    ])
+
+  def test_qnx_set_traced_relay_enable_with_machine_name(self):
+    mock_shell = mock.create_autospec(Shell, instance=True)
+    mock_shell.run.return_value = generate_mock_completed_process(
+        stdout_string=b"pid\n")
+    device = QnxDevice(mock_shell)
+
+    error = device.set_traced_relay("0.0.0.0:30001", "qnx_guest")
+
+    self.assertIsNone(error)
+    self.assertEqual(mock_shell.popen.call_args_list, [
+        mock.call(
+            f"{QnxDevice.QNX_PATH_ENV}; "
+            "PERFETTO_MACHINE_NAME=qnx_guest "
+            "PERFETTO_RELAY_SOCK_NAME=0.0.0.0:30001 traced_relay",
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL),
+        mock.call(
+            f"{QnxDevice.QNX_PATH_ENV}; traced_qnx_probes",
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL),
+    ])
+
+  def test_qnx_set_traced_relay_disable(self):
+    mock_shell = mock.create_autospec(Shell, instance=True)
+    mock_shell.run.return_value = generate_mock_completed_process(
+        stdout_string=b"pid\n")
+    device = QnxDevice(mock_shell)
+
+    error = device.set_traced_relay(None)
+
+    self.assertIsNone(error)
+    self.assertEqual(mock_shell.popen.call_args_list, [
+        mock.call(
+            f"{QnxDevice.QNX_PATH_ENV}; "
+            "PERFETTO_PRODUCER_SOCK_NAME=/tmp/perfetto-producer traced",
+            stderr=subprocess.DEVNULL),
+        mock.call(
+            f"{QnxDevice.QNX_PATH_ENV}; traced_qnx_probes",
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL),
+    ])
+
+  def test_qnx_set_traced_producer_relay_port_enable(self):
+    mock_shell = mock.create_autospec(Shell, instance=True)
+    mock_shell.run.return_value = generate_mock_completed_process(
+        stdout_string=b"pid\n1234\n")
+    device = QnxDevice(mock_shell)
+
+    error = device.set_traced_producer_relay_port("vsock://-1:30001")
+
+    self.assertIsNone(error)
+    self.assertEqual([call.args[0] for call in mock_shell.run.call_args_list], [
+        [f"{QnxDevice.QNX_PATH_ENV}; pidin -p tracelogger -f a"],
+        [f"{QnxDevice.QNX_PATH_ENV}; kill -SIGTERM 1234"],
+        [f"{QnxDevice.QNX_PATH_ENV}; pidin -p traced_relay -f a"],
+        [f"{QnxDevice.QNX_PATH_ENV}; kill -SIGTERM 1234"],
+        [f"{QnxDevice.QNX_PATH_ENV}; pidin -p traced -f a"],
+        [f"{QnxDevice.QNX_PATH_ENV}; kill -SIGTERM 1234"],
+        [f"{QnxDevice.QNX_PATH_ENV}; pidin -p traced_qnx_probes -f a"],
+        [f"{QnxDevice.QNX_PATH_ENV}; kill -SIGTERM 1234"],
+    ])
+    self.assertEqual(mock_shell.popen.call_args_list, [
+        mock.call(
+            f"{QnxDevice.QNX_PATH_ENV}; "
+            "PERFETTO_PRODUCER_SOCK_NAME=/tmp/perfetto-producer,vsock://-1:30001 "
+            "traced --enable-relay-endpoint",
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL),
+        mock.call(
+            f"{QnxDevice.QNX_PATH_ENV}; traced_qnx_probes",
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL),
+    ])
+
+  def test_qnx_set_traced_producer_relay_port_enable_with_machine_name(self):
+    mock_shell = mock.create_autospec(Shell, instance=True)
+    mock_shell.run.return_value = generate_mock_completed_process(
+        stdout_string=b"pid\n")
+    device = QnxDevice(mock_shell)
+
+    error = device.set_traced_producer_relay_port("0.0.0.0:30001",
+                                                  "qnx_primary")
+
+    self.assertIsNone(error)
+    self.assertEqual(mock_shell.popen.call_args_list, [
+        mock.call(
+            f"{QnxDevice.QNX_PATH_ENV}; "
+            "PERFETTO_PRODUCER_SOCK_NAME=/tmp/perfetto-producer,0.0.0.0:30001 "
+            "PERFETTO_MACHINE_NAME=qnx_primary "
+            "traced --enable-relay-endpoint",
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL),
+        mock.call(
+            f"{QnxDevice.QNX_PATH_ENV}; traced_qnx_probes",
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL),
+    ])
+
+  def test_qnx_set_traced_producer_relay_port_disable(self):
+    mock_shell = mock.create_autospec(Shell, instance=True)
+    mock_shell.run.return_value = generate_mock_completed_process(
+        stdout_string=b"pid\n")
+    device = QnxDevice(mock_shell)
+
+    error = device.set_traced_producer_relay_port(None)
+
+    self.assertIsNone(error)
+    self.assertEqual(mock_shell.popen.call_args_list, [
+        mock.call(
+            f"{QnxDevice.QNX_PATH_ENV}; "
+            "PERFETTO_PRODUCER_SOCK_NAME=/tmp/perfetto-producer traced ",
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL),
+        mock.call(
+            f"{QnxDevice.QNX_PATH_ENV}; traced_qnx_probes",
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL),
+    ])
 
 
 if __name__ == '__main__':
