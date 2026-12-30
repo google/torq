@@ -16,6 +16,7 @@
 
 import unittest
 import os
+import pathlib
 from unittest import mock
 
 from src.config import create_config_command
@@ -41,6 +42,16 @@ TEST_TRIGGER_MODE = "stop"
 
 class TorqUnitTest(unittest.TestCase):
 
+  def setUp(self):
+    # torq checks the downloaded simpleperf scripts by checksum, so mocking
+    # os.path.exists cannot make them appear to be present.
+    patcher = mock.patch(
+        "src.validate_simpleperf.temp_simpleperf_scripts_exist",
+        autospec=True,
+        return_value=True)
+    patcher.start()
+    self.addCleanup(patcher.stop)
+
   # TODO(b/285191111): Parameterize the test functions.
   def test_create_parser_default_values(self):
     args = parse_cli("torq")
@@ -55,6 +66,15 @@ class TorqUnitTest(unittest.TestCase):
     self.assertEqual(args.perfetto_config, "default")
     self.assertEqual(args.dur_ms, None)
     self.assertEqual(args.between_dur_ms, DEFAULT_DUR_MS)
+    self.assertEqual(args.prefix, "trace")
+
+  def test_create_parser_prefix(self):
+    args = parse_cli("torq --prefix mock-prefix")
+
+    args, error = verify_args(args)
+
+    self.assertEqual(error, None)
+    self.assertEqual(args.prefix, "mock-prefix")
 
   def test_create_parser_valid_event_names(self):
     args = parse_cli("torq -e custom")
@@ -212,9 +232,9 @@ class TorqUnitTest(unittest.TestCase):
 
     self.assertEqual(error.message, ("Command is invalid because"
                                      " --dur-ms cannot be set to a value"
-                                     " smaller than 3000."))
-    self.assertEqual(error.suggestion, ("Set --dur-ms 3000 to capture a"
-                                        " trace for 3 seconds."))
+                                     " smaller than 1000."))
+    self.assertEqual(error.suggestion, ("Set --dur-ms 1000 to capture a"
+                                        " trace for 1 seconds."))
 
     args = parse_cli("torq -d 0")
 
@@ -222,9 +242,9 @@ class TorqUnitTest(unittest.TestCase):
 
     self.assertEqual(error.message, ("Command is invalid because"
                                      " --dur-ms cannot be set to a value"
-                                     " smaller than 3000."))
-    self.assertEqual(error.suggestion, ("Set --dur-ms 3000 to capture a"
-                                        " trace for 3 seconds."))
+                                     " smaller than 1000."))
+    self.assertEqual(error.suggestion, ("Set --dur-ms 1000 to capture a"
+                                        " trace for 1 seconds."))
 
     args = parse_cli("torq -d 20")
 
@@ -232,9 +252,9 @@ class TorqUnitTest(unittest.TestCase):
 
     self.assertEqual(error.message, ("Command is invalid because"
                                      " --dur-ms cannot be set to a value"
-                                     " smaller than 3000."))
-    self.assertEqual(error.suggestion, ("Set --dur-ms 3000 to capture a"
-                                        " trace for 3 seconds."))
+                                     " smaller than 1000."))
+    self.assertEqual(error.suggestion, ("Set --dur-ms 1000 to capture a"
+                                        " trace for 1 seconds."))
 
   def test_verify_args_valid_between_dur_ms_values(self):
     args = parse_cli("torq -r 2 --between-dur-ms 10000")
@@ -251,9 +271,9 @@ class TorqUnitTest(unittest.TestCase):
 
     self.assertEqual(error.message, ("Command is invalid because"
                                      " --between-dur-ms cannot be set to"
-                                     " a smaller value than 3000."))
-    self.assertEqual(error.suggestion, ("Set --between-dur-ms 3000 to wait"
-                                        " 3 seconds between each run."))
+                                     " a smaller value than 1000."))
+    self.assertEqual(error.suggestion, ("Set --between-dur-ms 1000 to wait"
+                                        " 1 seconds between each run."))
 
     args = parse_cli("torq -r 2 --between-dur-ms 0")
 
@@ -261,9 +281,9 @@ class TorqUnitTest(unittest.TestCase):
 
     self.assertEqual(error.message, ("Command is invalid because"
                                      " --between-dur-ms cannot be set to a"
-                                     " smaller value than 3000."))
-    self.assertEqual(error.suggestion, ("Set --between-dur-ms 3000 to wait"
-                                        " 3 seconds between each run."))
+                                     " smaller value than 1000."))
+    self.assertEqual(error.suggestion, ("Set --between-dur-ms 1000 to wait"
+                                        " 1 seconds between each run."))
 
     args = parse_cli("torq -r 2 --between-dur-ms 20")
 
@@ -271,9 +291,9 @@ class TorqUnitTest(unittest.TestCase):
 
     self.assertEqual(error.message, ("Command is invalid because"
                                      " --between-dur-ms cannot be set to a"
-                                     " smaller value than 3000."))
-    self.assertEqual(error.suggestion, ("Set --between-dur-ms 3000 to wait"
-                                        " 3 seconds between each run."))
+                                     " smaller value than 1000."))
+    self.assertEqual(error.suggestion, ("Set --between-dur-ms 1000 to wait"
+                                        " 1 seconds between each run."))
 
   def test_verify_args_valid_runs_values(self):
     args = parse_cli("torq -r 4")
@@ -343,16 +363,19 @@ class TorqUnitTest(unittest.TestCase):
     self.assertEqual(error.message, ("Command is invalid because"
                                      " --perfetto-config is not a"
                                      " valid file path: unexisting-file"))
-    self.assertEqual(error.suggestion, ("Predefined perfetto configs can be"
-                                        " used:\n"
-                                        "\t torq --perfetto-config default\n"
-                                        "\t torq --perfetto-config"
-                                        " lightweight\n"
-                                        "\t torq --perfetto-config memory\n"
-                                        "\t A filepath with a config can also"
-                                        " be used:\n"
-                                        "\t torq --perfetto-config"
-                                        " <config-filepath>"))
+    self.assertEqual(error.suggestion,
+                     ("Predefined perfetto configs can be"
+                      " used:\n"
+                      "\t torq --perfetto-config default\n"
+                      "\t torq --perfetto-config"
+                      " lightweight\n"
+                      "\t torq --perfetto-config memory\n"
+                      "\t torq --perfetto-config qnx\n"
+                      "\t torq --perfetto-config android-qnx\n"
+                      "\t A filepath with a config can also"
+                      " be used:\n"
+                      "\t torq --perfetto-config"
+                      " <config-filepath>"))
 
     args = parse_cli("torq --perfetto-config mock-directory")
 
@@ -361,16 +384,19 @@ class TorqUnitTest(unittest.TestCase):
     self.assertEqual(error.message, ("Command is invalid because"
                                      " --perfetto-config is not a"
                                      " valid file path: mock-directory"))
-    self.assertEqual(error.suggestion, ("Predefined perfetto configs can be"
-                                        " used:\n"
-                                        "\t torq --perfetto-config default\n"
-                                        "\t torq --perfetto-config"
-                                        " lightweight\n"
-                                        "\t torq --perfetto-config memory\n"
-                                        "\t A filepath with a config can also"
-                                        " be used:\n"
-                                        "\t torq --perfetto-config"
-                                        " <config-filepath>"))
+    self.assertEqual(error.suggestion,
+                     ("Predefined perfetto configs can be"
+                      " used:\n"
+                      "\t torq --perfetto-config default\n"
+                      "\t torq --perfetto-config"
+                      " lightweight\n"
+                      "\t torq --perfetto-config memory\n"
+                      "\t torq --perfetto-config qnx\n"
+                      "\t torq --perfetto-config android-qnx\n"
+                      "\t A filepath with a config can also"
+                      " be used:\n"
+                      "\t torq --perfetto-config"
+                      " <config-filepath>"))
 
   def test_verify_args_from_user_and_event_valid_dependency(self):
     args = parse_cli(("torq -e user-switch --from-user 0"
@@ -1146,6 +1172,110 @@ class TorqUnitTest(unittest.TestCase):
         error.message, "Command is invalid because %s is an "
         "invalid file path." % TEST_FILE)
     self.assertEqual(error.suggestion, "Make sure your file exists.")
+
+  @mock.patch('pathlib.Path.is_file')
+  def test_verify_args_valid_script_file(self, mock_is_file):
+    mock_is_file.return_value = True
+    args = parse_cli("torq --script mock-script.sh")
+
+    args, error = verify_args(args)
+
+    self.assertEqual(error, None)
+    self.assertEqual(args.event, "custom")
+    self.assertTrue(isinstance(args.script, pathlib.Path))
+    self.assertEqual(str(args.script), os.path.abspath("mock-script.sh"))
+
+  @mock.patch('src.profiler.sys.stdin')
+  def test_verify_args_valid_script_stdin(self, mock_stdin):
+    mock_stdin.isatty.return_value = False
+    mock_stdin.read.return_value = "sleep 10"
+    args = parse_cli("torq --script")
+
+    args, error = verify_args(args)
+
+    self.assertEqual(error, None)
+    self.assertEqual(args.event, "custom")
+    self.assertEqual(args.script, "sleep 10")
+    self.assertTrue(isinstance(args.script, str))
+
+  def test_verify_args_valid_script_inline(self):
+    args = parse_cli("torq --script \"sleep 10\"")
+
+    args, error = verify_args(args)
+
+    self.assertEqual(error, None)
+    self.assertEqual(args.event, "custom")
+    self.assertEqual(args.script, "sleep 10")
+    self.assertTrue(isinstance(args.script, str))
+
+  @mock.patch('pathlib.Path.is_file')
+  def test_verify_args_script_long_path_warning(self, mock_is_file):
+    mock_is_file.side_effect = OSError("File name too long")
+    long_script = "a" * 4096
+    args = parse_cli(f'torq --script "{long_script}"')
+
+    args, error = verify_args(args)
+
+    self.assertEqual(error, None)
+    self.assertEqual(args.script, long_script)
+    self.assertTrue(isinstance(args.script, str))
+
+  @mock.patch('pathlib.Path.is_file')
+  def test_verify_args_script_long_filename_warning(self, mock_is_file):
+    mock_is_file.side_effect = OSError("File name too long")
+    long_filename = "a" * 300
+    args = parse_cli(f'torq --script "{long_filename}"')
+
+    args, error = verify_args(args)
+
+    self.assertEqual(error, None)
+    self.assertEqual(args.script, long_filename)
+    self.assertTrue(isinstance(args.script, str))
+
+  @mock.patch('pathlib.Path.is_file')
+  def test_verify_args_script_os_error_handling(self, mock_is_file):
+    mock_is_file.side_effect = OSError("Permission denied")
+    args = parse_cli('torq --script "some_script.sh"')
+
+    args, error = verify_args(args)
+
+    self.assertEqual(error, None)
+    self.assertEqual(args.script, "some_script.sh")
+    self.assertTrue(isinstance(args.script, str))
+
+  @mock.patch('pathlib.Path.is_file')
+  def test_verify_args_script_value_error_handling(self, mock_is_file):
+    mock_is_file.side_effect = ValueError("embedded null byte")
+    args = parse_cli('torq --script "some_script.sh"')
+
+    args, error = verify_args(args)
+
+    self.assertEqual(error, None)
+    self.assertEqual(args.script, "some_script.sh")
+    self.assertTrue(isinstance(args.script, str))
+
+  def test_verify_args_script_invalid_event(self):
+    args = parse_cli("torq -e boot --script mock-script.sh")
+
+    args, error = verify_args(args)
+
+    self.assertNotEqual(error, None)
+    self.assertEqual(error.message,
+                     ("Command is invalid because --script is passed and"
+                      " --event is not set to custom."))
+
+  @mock.patch('src.profiler.sys.stdin')
+  def test_verify_args_script_missing_script(self, mock_stdin):
+    mock_stdin.isatty.return_value = True
+    args = parse_cli("torq --script")
+
+    args, error = verify_args(args)
+
+    self.assertNotEqual(error, None)
+    self.assertEqual(
+        error.message,
+        "Command is invalid because --script was used for stdin redirect, but stdin is a TTY."
+    )
 
 
 if __name__ == '__main__':

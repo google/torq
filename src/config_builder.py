@@ -15,6 +15,7 @@
 #
 
 import argparse
+import secrets
 import textwrap
 from .base import ANDROID_SDK_VERSION_T, ValidationError
 
@@ -145,7 +146,7 @@ def create_trigger_config(trigger_names, trigger_mode, trigger_timeout_ms,
 
 
 def build_predefined_config(command,
-                            android_sdk_version,
+                            android_sdk_version=None,
                             predefined_ftrace_events=None,
                             sys_stats_events=None,
                             predefined_atrace_events=None,
@@ -260,7 +261,7 @@ def build_predefined_config(command,
     return None, error
 
   cpufreq_period_string = "cpufreq_period_ms: 500"
-  if android_sdk_version < ANDROID_SDK_VERSION_T:
+  if android_sdk_version is None or android_sdk_version < ANDROID_SDK_VERSION_T:
     cpufreq_period_string = ""
 
   trigger_config = ""
@@ -553,10 +554,61 @@ def build_memory_config(command, android_sdk_version):
       extra_configs=extra_configs)
 
 
+def build_qnx_config(command, android_sdk_version):
+  buffers = f'''
+    buffers: {{
+      size_kb: 260096
+      fill_policy: RING_BUFFER
+    }}'''
+
+  extra_configs = f'''
+    # Enable qnx data sources
+    data_sources {{
+      config {{
+        name: "qnx.kernel"
+      }}
+    }}'''
+
+  # QNX config does not use Android specific data sources
+  return build_predefined_config(
+      command,
+      predefined_ftrace_events=[],
+      sys_stats_events="",
+      predefined_atrace_events="",
+      buffers=buffers,
+      linux_process_stats="",
+      android_logs="",
+      android_packages="",
+      sys_stats="",
+      surface_flinger="",
+      ftrace="",
+      metatrace="",
+      extra_configs=extra_configs)
+
+
+def build_android_qnx_config(command, android_sdk_version):
+  # Android-QNX config merges Android default with QNX config
+  extra_configs = f'''
+    data_sources {{
+      config {{
+        name: "qnx.kernel"
+        target_buffer: 2
+      }}
+    }}
+
+    trace_all_machines: true
+    '''
+
+  return build_predefined_config(
+      command, android_sdk_version, extra_configs=extra_configs)
+
+
 PREDEFINED_PERFETTO_CONFIGS = {
     'default': build_default_config,
     'lightweight': build_lightweight_config,
-    'memory': build_memory_config
+    'memory': build_memory_config,
+    'qnx': build_qnx_config,
+    'android-qnx': build_android_qnx_config
 }
 
 
@@ -564,13 +616,21 @@ def build_custom_config(command):
   file_content = ""
   duration_prefix = "duration_ms:"
   appended_duration = ""
-  if command.dur_ms is not None:
+  cli_dur_ms_set = command.dur_ms is not None
+  if cli_dur_ms_set:
     appended_duration = duration_prefix + " " + str(command.dur_ms)
   try:
     with open(command.perfetto_config, "r") as file:
       for line in file:
         stripped_line = line.strip()
         if stripped_line.startswith(duration_prefix):
+          if cli_dur_ms_set:
+            return None, ValidationError(
+                ("Command is invalid because --dur-ms cannot be passed when"
+                 " custom perfetto-config %s already specifies a duration_ms"
+                 " field." % command.perfetto_config),
+                ("Remove --dur-ms from the command or remove the duration_ms"
+                 " field from %s." % command.perfetto_config))
           duration = stripped_line[len(duration_prefix):].strip()
           appended_duration = ""
           command.dur_ms = int(duration)
@@ -586,5 +646,10 @@ def build_custom_config(command):
     return None, ValidationError(
         ("Failed to parse custom perfetto-config on"
          " local file path: %s. %s" % (command.perfetto_config, str(e))), None)
-  config_string = f"<<EOF\n\n{file_content}\n{appended_duration}\n\nEOF"
+  # The config reaches perfetto through a shell here-document. Quote the
+  # delimiter so that nothing in the file is expanded by the shell, and make
+  # it unguessable so that no line in the file can end the here-document.
+  delimiter = "TORQ_CONFIG_" + secrets.token_hex(16)
+  config_string = (f"<<'{delimiter}'\n\n{file_content}\n{appended_duration}"
+                   f"\n\n{delimiter}")
   return config_string, None

@@ -15,20 +15,26 @@
 #
 
 import argparse
+import re
 from pathlib import Path
 
 from .base import ANDROID_SDK_VERSION_T, Command, ValidationError
 from .config_builder import create_common_config_parser, PREDEFINED_PERFETTO_CONFIGS
+from .device import OsCodes
 from .handle_input import HandleInput
 from .profiler import verify_trigger_args
 from .utils import run_subprocess, TEXTPROTO_FILE_EXTENSIONS
+
+# The config pull file path is used in a shell command, so reject shell
+# metacharacters.
+_FILE_PATH_RE = re.compile(r"^[A-Za-z0-9_./~+-]+$")
 
 
 def add_config_parser(subparsers):
   common_config_args = argparse.ArgumentParser(add_help=False)
   common_config_args.add_argument(
       'config_name',
-      choices=['lightweight', 'default', 'memory'],
+      choices=['lightweight', 'default', 'memory', 'qnx', 'android-qnx'],
       help='Name of the predefined config to copy')
 
   common_profiler_args = create_common_config_parser()
@@ -79,7 +85,15 @@ def verify_config_args(args):
   if args.config_subcommand == "pull":
     if args.file_path is None:
       args.file_path = Path("./" + args.config_name + ".txtpb")
-    elif not args.file_path.suffix:
+    else:
+      args.file_path = args.file_path.expanduser()
+    if not _FILE_PATH_RE.fullmatch(str(args.file_path)):
+      return None, ValidationError(
+          ("File path '%s' contains characters that are not allowed." %
+           args.file_path),
+          ("Use only letters, digits, '_', '.', '/', '~', '+' and '-' in the"
+           " file path."))
+    if not args.file_path.suffix:
       args.file_path = args.file_path.with_suffix(".txtpb")
     elif args.file_path.suffix not in TEXTPROTO_FILE_EXTENSIONS:
       return None, ValidationError(
@@ -132,8 +146,7 @@ def create_config_command(args):
 
 def execute_show_or_pull_command(command, device):
   android_sdk_version = ANDROID_SDK_VERSION_T
-  error = device.check_device_connection()
-  if error is None:
+  if device is not None and device.os() == OsCodes.OS_ANDROID:
     device.root_device()
     android_sdk_version = device.get_android_sdk_version()
 

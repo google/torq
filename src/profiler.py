@@ -17,26 +17,29 @@
 import argparse
 import datetime
 import os
+import pathlib
+import subprocess
+import sys
 import time
 
 from .base import (ANDROID_SDK_VERSION_T, Command, CommandExecutor,
                    ValidationError)
 from .config_builder import (build_custom_config, create_common_config_parser,
                              PREDEFINED_PERFETTO_CONFIGS)
-from .device import SIMPLEPERF_TRACE_FILE, POLLING_INTERVAL_SECS
+from .device import OsCodes, SIMPLEPERF_TRACE_FILE
 from .handle_input import HandleInput
 from .open_ui_utils import open_trace, WEB_UI_ADDRESS
-from .utils import convert_simpleperf_to_gecko, poll_is_task_completed
+from .utils import (convert_simpleperf_to_gecko, is_file_path,
+                    poll_is_task_completed, PERFETTO_BOOT_TRACE_FILE,
+                    PERFETTO_DEVICE_FOLDER, PERFETTO_TRACE_FILE,
+                    POLLING_INTERVAL_SECS)
 from .validate_simpleperf import verify_simpleperf_args
 
 DEFAULT_DUR_MS = 10000
 DEFAULT_OUT_DIR = "."
 MAX_WAIT_FOR_INIT_USER_SWITCH_SECS = 180
-MIN_DURATION_MS = 3000
+MIN_DURATION_MS = 1000
 MIN_STOP_DELAY_MS = 1000
-PERFETTO_DEVICE_FOLDER = "/data/misc/perfetto-traces"
-PERFETTO_TRACE_FILE = PERFETTO_DEVICE_FOLDER + "/trace.perfetto-trace"
-PERFETTO_BOOT_TRACE_FILE = PERFETTO_DEVICE_FOLDER + "/boottrace.perfetto-trace"
 SIMPLEPERF_DEVICE_TRACE_FOLDER = "/tmp/simpleperf-traces"
 SIMPLEPERF_STOP_TIMEOUT_SECS = 60
 TRACE_START_DELAY_SECS = 0.5
@@ -58,6 +61,12 @@ def add_profiler_parser(subparsers):
       choices=['boot', 'user-switch', 'app-startup', 'custom'],
       default='custom',
       help='The event to trace/profile.')
+  profiler_parser.add_argument(
+      '--script',
+      nargs='?',
+      const=sys.stdin,
+      help='The path to the script or the script content itself. Use without value to read from stdin.'
+  )
   profiler_parser.add_argument(
       '-p',
       '--profiler',
@@ -109,6 +118,8 @@ def add_profiler_parser(subparsers):
       '--to-user',
       type=int,
       help='The user id of user that system is switching to.')
+  profiler_parser.add_argument(
+      '--prefix', default='trace', help='The prefix for the trace file.')
   profiler_parser.add_argument(
       '--symbols', help='Specifies path to symbols library.')
 
@@ -165,6 +176,24 @@ def verify_profiler_args(args):
         "Command is invalid because --app is not passed.",
         ("Set --event %s --app <package> to perform an %s." %
          (args.event, args.event)))
+
+  if args.script is not None:
+    if args.event != "custom":
+      return None, ValidationError((
+          "Command is invalid because --script is passed and --event is not set"
+          " to custom."), ("To profile a script run:"
+                           " torq --script <path-to-script>"))
+
+    if args.script is sys.stdin:
+      # Ensure stdin is a pipe/redirect (not a TTY) to prevent hanging on read
+      if sys.stdin.isatty():
+        return None, ValidationError(
+            "Command is invalid because --script was used for stdin redirect, but stdin is a TTY.",
+            "Pipe a script into torq, e.g.: cat script.sh | torq --script")
+      args.script = sys.stdin.read()
+    else:
+      if is_file_path(args.script):
+        args.script = pathlib.Path(args.script).resolve()
 
   if args.runs < 1:
     return None, ValidationError(
@@ -282,7 +311,7 @@ def verify_profiler_args(args):
     if error is not None:
       return None, error
   else:
-    args.scripts_path = None
+    args.simpleperf_scripts_dir = None
 
   return verify_trigger_args(args)
 
@@ -373,9 +402,11 @@ def verify_trigger_args(args):
   return args, None
 
 
-def get_executor(event):
+def get_executor(event, script=None):
   match event:
     case "custom":
+      if script is not None:
+        return ScriptCommandExecutor()
       return ProfilerCommandExecutor()
     case "user-switch":
       return UserSwitchCommandExecutor()
@@ -393,10 +424,11 @@ def execute_profiler_command(args, device):
       args.app, args.runs, args.simpleperf_event, args.perfetto_config,
       args.between_dur_ms, args.ui, args.excluded_ftrace_events,
       args.included_ftrace_events, args.from_user, args.to_user,
-      args.scripts_path, args.symbols, args.trigger_names,
-      args.trigger_timeout_ms, args.trigger_stop_delay_ms, args.trigger_mode)
+      args.simpleperf_scripts_dir, args.symbols, args.trigger_names,
+      args.trigger_timeout_ms, args.trigger_stop_delay_ms, args.trigger_mode,
+      args.prefix, args.script)
 
-  executor = get_executor(command.event)
+  executor = get_executor(command.event, command.script)
 
   return executor.execute(command, device)
 
@@ -406,11 +438,30 @@ class ProfilerCommand(Command):
   Represents commands which profile and trace the system.
   """
 
-  def __init__(self, type, event, profiler, out_dir, dur_ms, app, runs,
-               simpleperf_event, perfetto_config, between_dur_ms, ui,
-               excluded_ftrace_events, included_ftrace_events, from_user,
-               to_user, scripts_path, symbols, trigger_names,
-               trigger_timeout_ms, trigger_stop_delay_ms, trigger_mode):
+  def __init__(self,
+               type,
+               event,
+               profiler,
+               out_dir,
+               dur_ms,
+               app,
+               runs,
+               simpleperf_event,
+               perfetto_config,
+               between_dur_ms,
+               ui,
+               excluded_ftrace_events,
+               included_ftrace_events,
+               from_user,
+               to_user,
+               simpleperf_scripts_dir,
+               symbols,
+               trigger_names,
+               trigger_timeout_ms,
+               trigger_stop_delay_ms,
+               trigger_mode,
+               prefix,
+               script=None):
     super().__init__(type)
     self.event = event
     self.profiler = profiler
@@ -426,12 +477,14 @@ class ProfilerCommand(Command):
     self.included_ftrace_events = included_ftrace_events
     self.from_user = from_user
     self.to_user = to_user
-    self.scripts_path = scripts_path
+    self.simpleperf_scripts_dir = simpleperf_scripts_dir
     self.symbols = symbols
+    self.prefix = prefix
     self.trigger_names = trigger_names
     self.trigger_timeout_ms = trigger_timeout_ms
     self.trigger_stop_delay_ms = trigger_stop_delay_ms
     self.trigger_mode = trigger_mode
+    self.script = script
 
     if self.event == "user-switch":
       self.original_user = None
@@ -439,6 +492,8 @@ class ProfilerCommand(Command):
   def validate(self, device):
     print("Further validating arguments of ProfilerCommand.")
     if self.profiler == "perfetto":
+      if self.perfetto_config == "default" and device.os() == OsCodes.OS_QNX:
+        self.perfetto_config = "qnx"
       error = self.validate_trace_folder(device)
       if error is not None:
         return error
@@ -459,6 +514,11 @@ class ProfilerCommand(Command):
         return self.validate_app_startup(device)
 
   def validate_user_switch(self, device):
+    if device.os() != OsCodes.OS_ANDROID:
+      return ValidationError(
+          ("Cannot perform user-switch on device with serial"
+           f" {device.id()} because user-switch is only supported on Android"
+           " devices."), "Use an Android device to perform a user-switch.")
     error = device.user_exists(self.to_user)
     if error is not None:
       return error
@@ -469,11 +529,21 @@ class ProfilerCommand(Command):
       error = device.user_exists(self.from_user)
       if error is not None:
         return error
+    if device.is_headless_system_user_mode():
+      system_user = device.get_system_user()
+      if self.to_user == system_user or self.from_user == system_user:
+        return ValidationError(
+            ("Cannot perform user-switch on device with"
+             f" serial {device.id()} running in Headless System User Mode"
+             f" (HSUM), where user {system_user} is a non-interactive background"
+             " system user."),
+            ("Choose an interactive user."),
+        )
     if self.from_user == self.to_user:
       return ValidationError(
           "Cannot perform user-switch to user %s because"
           " the current user on device %s is already %s." %
-          (self.to_user, device.serial, self.from_user),
+          (self.to_user, device.id(), self.from_user),
           "Choose a --to-user ID that is different than"
           " the --from-user ID.")
     return None
@@ -493,23 +563,23 @@ class ProfilerCommand(Command):
     if self.app not in packages:
       return ValidationError(
           ("Package %s does not exist on device with serial"
-           " %s." % (self.app, device.serial)),
+           " %s." % (self.app, device.id())),
           ("Select from one of the following packages on"
-           " device with serial %s: \n\t %s" % (device.serial,
+           " device with serial %s: \n\t %s" % (device.id(),
                                                 (",\n\t ".join(packages)))))
     if device.is_process_running(self.app):
       return ValidationError(("Package %s is already running on device with"
-                              " serial %s." % (self.app, device.serial)),
+                              " serial %s." % (self.app, device.id())),
                              ("Run 'adb -s %s shell am force-stop %s' to close"
                               " the package %s before trying to start it." %
-                              (device.serial, self.app, self.app)))
+                              (device.id(), self.app, self.app)))
     return None
 
   def validate_trace_folder(self, device):
     if not device.file_exists(PERFETTO_DEVICE_FOLDER):
       return ValidationError(
           "%s folder does not exist on device with"
-          " serial %s." % (PERFETTO_DEVICE_FOLDER, device.serial),
+          " serial %s." % (PERFETTO_DEVICE_FOLDER, device.id()),
           "Make sure that your device has %s properly"
           " configured." % self.profiler.capitalize())
     return None
@@ -521,8 +591,11 @@ class ProfilerCommandExecutor(CommandExecutor):
     self.trace_cancelled = False
 
   def execute_command(self, command, device):
+    android_sdk_version = ANDROID_SDK_VERSION_T
+    if device.os() == OsCodes.OS_ANDROID:
+      android_sdk_version = device.get_android_sdk_version()
     config, error = ProfilerCommandExecutor.create_config(
-        command, device.get_android_sdk_version())
+        command, android_sdk_version)
     if error is not None:
       return error
     error = self.prepare_device(command, device, config)
@@ -533,10 +606,10 @@ class ProfilerCommandExecutor(CommandExecutor):
     for run in range(1, command.runs + 1):
       timestamp = datetime.datetime.now().strftime("%Y-%m-%d-%H-%M-%S")
       if command.profiler == "perfetto":
-        host_raw_trace_filename = f"{command.out_dir}/trace-{timestamp}.perfetto-trace"
+        host_raw_trace_filename = f"{command.out_dir}/{command.prefix}-{timestamp}.perfetto-trace"
       else:
-        host_raw_trace_filename = f"{command.out_dir}/perf-{timestamp}.data"
-        host_gecko_trace_filename = f"{command.out_dir}/perf-{timestamp}.json"
+        host_raw_trace_filename = f"{command.out_dir}/{command.prefix}-{timestamp}.data"
+        host_gecko_trace_filename = f"{command.out_dir}/{command.prefix}-{timestamp}.json"
       error = self.prepare_device_for_run(command, device)
       if error is not None:
         return error
@@ -544,6 +617,9 @@ class ProfilerCommandExecutor(CommandExecutor):
       if self.trace_cancelled:
         return self.cleanup(command, device)
       error = self.execute_run(command, device, config, run)
+      if error is not None:
+        return error
+      error = self.cleanup_for_run(command, device)
       if error is not None:
         return error
       print("Run lasted for %.3f seconds." % (time.time() - start_time))
@@ -582,7 +658,10 @@ class ProfilerCommandExecutor(CommandExecutor):
       return build_custom_config(command)
 
   def prepare_device(self, command, device, config):
-    return None
+    error = None
+    if command.profiler == "perfetto":
+      error = device.setup_perfetto()
+    return error
 
   def prepare_device_for_run(self, command, device):
     if command.profiler == "perfetto":
@@ -597,14 +676,15 @@ class ProfilerCommandExecutor(CommandExecutor):
     else:
       process = device.start_simpleperf_trace(command)
     time.sleep(TRACE_START_DELAY_SECS)
+    # trigger_system_event should always be a non-blocking call
     error = self.trigger_system_event(command, device)
     if error is not None:
-      print("Trace interrupted.")
+      print("Event execution failed. Stopping trace.")
       self.stop_process(device, command.profiler)
       return error
     self.wait_for_trace(command, device, process)
     if device.is_process_running(command.profiler):
-      print("\nTrace interrupted.")
+      print("\nTrace interrupted by user.")
       self.stop_process(device, command.profiler)
     return None
 
@@ -633,14 +713,30 @@ class ProfilerCommandExecutor(CommandExecutor):
         while device.pull_file(f"{PERFETTO_TRACE_FILE}.{i}",
                                f"{host_raw_trace_filename}.{i}"):
           i += 1
-      else:
-        device.pull_file(PERFETTO_TRACE_FILE, host_raw_trace_filename)
+      elif not device.pull_file(PERFETTO_TRACE_FILE, host_raw_trace_filename):
+        # Since it is possible for no trigger event to be emitted,
+        # we do not return an error if no trace file is pulled when waiting
+        # on triggers.
+        if not command.trigger_names:
+          return ValidationError(
+              f"Failed to pull {PERFETTO_TRACE_FILE} from device {device.id()}.",
+              None)
     else:
-      device.pull_file(SIMPLEPERF_TRACE_FILE, host_raw_trace_filename)
-      convert_simpleperf_to_gecko(command.scripts_path, host_raw_trace_filename,
+      if not device.pull_file(SIMPLEPERF_TRACE_FILE, host_raw_trace_filename):
+        return ValidationError(
+            f"Failed to pull {SIMPLEPERF_TRACE_FILE} from device {device.id()}.",
+            None)
+      convert_simpleperf_to_gecko(command.simpleperf_scripts_dir,
+                                  host_raw_trace_filename,
                                   host_gecko_trace_filename, command.symbols)
+    return None
 
   def cleanup(self, command, device):
+    """Performs session-level cleanup after all profiling runs complete."""
+    return None
+
+  def cleanup_for_run(self, command, device):
+    """Performs per-run cleanup after an individual profiling run completes."""
     return None
 
   def signal_handler(self, sig, frame):
@@ -660,7 +756,7 @@ class ProfilerCommandExecutor(CommandExecutor):
       device.kill_process(name)
 
   def is_trace_cancelled(self, profiler, device, process):
-    return process.poll() is not None or self.trace_cancelled
+    return not process.is_running() or self.trace_cancelled
 
 
 class UserSwitchCommandExecutor(ProfilerCommandExecutor):
@@ -679,7 +775,7 @@ class UserSwitchCommandExecutor(ProfilerCommandExecutor):
           lambda: device.get_current_user() == command.from_user):
         raise Exception(
             ("Device with serial %s took more than %d secs to "
-             "switch to the initial user." % (device.serial, dur_seconds)))
+             "switch to the initial user." % (device.id(), dur_seconds)))
 
   def trigger_system_event(self, command, device):
     print("Switching from the from-user, %s, to the to-user, %s." %
@@ -691,12 +787,14 @@ class UserSwitchCommandExecutor(ProfilerCommandExecutor):
       print("Switching from the to-user, %s, back to the original user, %s." %
             (command.to_user, command.original_user))
       device.perform_user_switch(command.original_user)
+    return None
 
 
 class BootCommandExecutor(ProfilerCommandExecutor):
 
   def prepare_device(self, command, device, config):
     device.write_to_file("/data/misc/perfetto-configs/boottrace.pbtxt", config)
+    return None
 
   def prepare_device_for_run(self, command, device):
     device.remove_file(f'{PERFETTO_BOOT_TRACE_FILE}*')
@@ -729,8 +827,13 @@ class BootCommandExecutor(ProfilerCommandExecutor):
       while device.pull_file(f'{PERFETTO_BOOT_TRACE_FILE}.{i}',
                              f'{host_raw_trace_filename}.{i}'):
         i += 1
-    else:
-      device.pull_file(PERFETTO_BOOT_TRACE_FILE, host_raw_trace_filename)
+    elif not device.pull_file(PERFETTO_BOOT_TRACE_FILE,
+                              host_raw_trace_filename):
+      return ValidationError(
+          f"Failed to pull {PERFETTO_BOOT_TRACE_FILE} from device {device.id()}.",
+          None)
+
+    return None
 
   def is_trace_cancelled(self, profiler, device, process):
     return not device.is_process_running(profiler) or self.trace_cancelled
@@ -746,3 +849,51 @@ class AppStartupCommandExecutor(ProfilerCommandExecutor):
 
   def trigger_system_event(self, command, device):
     return device.start_package(command.app)
+
+
+class ScriptCommandExecutor(ProfilerCommandExecutor):
+
+  def trigger_system_event(self, command, device):
+    env = os.environ.copy()
+    if device.os() == OsCodes.OS_ANDROID and device.id():
+      env["ANDROID_SERIAL"] = device.id()
+
+    if isinstance(command.script, str):
+      cmd = ["/bin/sh"]
+      kwargs = {"stdin": subprocess.PIPE, "text": True}
+      self.script_desc = "inline script"
+    elif isinstance(command.script, pathlib.Path):
+      cmd = [str(command.script)]
+      kwargs = {}
+      self.script_desc = f"script file {command.script}"
+
+    try:
+      self.script_process = subprocess.Popen(cmd, env=env, **kwargs)
+      if isinstance(command.script, str):
+        self.script_process.stdin.write(command.script)
+        self.script_process.stdin.close()
+    except PermissionError:
+      return ValidationError(
+          f"Permission denied executing script: {command.script}",
+          "Ensure the script has execute permissions (chmod +x).")
+    except Exception as e:
+      return ValidationError(f"Failed to execute {self.script_desc }: {e}",
+                             None)
+
+    return None
+
+  def is_trace_cancelled(self, profiler, device, process):
+    return super().is_trace_cancelled(
+        profiler, device, process) or self.script_process.poll() is not None
+
+  def cleanup_for_run(self, command, device):
+    if self.trace_cancelled:
+      self.script_process.kill()
+
+    returncode = self.script_process.wait()
+
+    if not self.trace_cancelled and returncode != 0:
+      return ValidationError(
+          f"Failed to execute {self.script_desc}: Command returned exit status {returncode}",
+          None)
+    return None
